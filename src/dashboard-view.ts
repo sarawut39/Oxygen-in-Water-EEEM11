@@ -24,7 +24,7 @@ for (const [id, name, unit] of fields) {
 for (const id of ["min", "max"] as const) {
   const label = `Set DO ${id === "min" ? "Min" : "Max"}`;
   const block = document.createElement("div");
-  block.innerHTML = `<label for="limit-${id}">${label}</label><div class="limit"><input id="limit-${id}" class="editable" type="text" readonly placeholder="--"><input id="slider-${id}" type="range" aria-label="${label} slider" min="0" max="20" step="0.1" disabled data-unknown="true"></div>`;
+  block.innerHTML = `<label for="limit-${id}">${label}</label><div class="limit"><input id="limit-${id}" class="editable" type="text" inputmode="decimal" placeholder="--"><input id="slider-${id}" type="range" aria-label="${label} slider" min="0" max="20" step="0.1" data-unknown="true"></div>`;
   el("limits").append(block);
 }
 function readout(id: string, x: unknown) {
@@ -77,7 +77,8 @@ export function render(r: Reading | null) {
   hz.title = f === 50 || f === 60 ? "" : "No confirmed data";
   for (const id of ["min", "max"] as const) {
     const v = x[`do_${id}`];
-    readout(`limit-${id}`, v);
+    const input = el<HTMLInputElement>(`limit-${id}`);
+    if (document.activeElement !== input) input.value = format(v);
     const slider = el<HTMLInputElement>(`slider-${id}`);
     slider.dataset.unknown = String(!finite(v));
     if (finite(v)) {

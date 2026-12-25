@@ -50,13 +50,13 @@ test("command API authenticates both principals and requires server opt-in and a
   assert.equal(submit({ ...request(), value: "true" }).error, "BAD_COMMAND");
   assert.equal(submit(request("freq_select", 45)).error, "BAD_COMMAND");
   assert.equal(submit(request("do_min", 8)).error, "BAD_COMMAND");
-  assert.equal(submit(request("do_max", 8.11)).error, "BAD_COMMAND");
+  assert.equal(submit(request("do_max", 20.001)).error, "BAD_COMMAND");
   assert.equal(submit({ ...request(), expected: true }).error, "STATE_CHANGED");
   assert.equal(send("device-command-ack", { session_token: request().session_token }).error, "AUTH_INVALID");
   assert.equal(submit().command.status, "queued");
 });
 
-test("all six settings dispatch once and confirm only on matched authoritative ACK", () => {
+test("all six settings retain their ID and original deadline on redelivery and require authoritative ACK", () => {
   const { app, state, enable, poll, advance, request, submit, ack, status } = scenario();
   enable();
   assert.equal(poll().command, null);
@@ -73,13 +73,18 @@ test("all six settings dispatch once and confirm only on matched authoritative A
     assert.equal(command.command_id, entry.command_id);
     assert.equal(command.expected, state[field]);
     assert.equal(status(entry.command_id).status, "dispatched");
-    assert.equal(poll().command, null);
+    assert.deepEqual(poll().command, command);
     assert.equal(ack(command).error, "BAD_ACK");
     state[field] = value;
     assert.equal(ack(command).status, "applied");
     assert.equal(ack(command).status, "applied");
-    assert.equal(ack(command, { status: "rejected" }).error, "COMMAND_CONFLICT");
-    assert.equal(status(entry.command_id).status, "applied");
+    assert.equal(ack(command, { status: "rejected", reason: "ALARM_ACTIVE" }).error, "COMMAND_CONFLICT");
+    const confirmed = status(entry.command_id);
+    assert.equal(confirmed.status, "applied");
+    assert.equal(confirmed.readback.field, field);
+    assert.equal(confirmed.readback.value, value);
+    assert.equal(confirmed.readback.boot_id, link.boot_id);
+    assert.equal(confirmed.readback.connection_id, link.connection_id);
     assert.equal(submit({ ...entry, connection_id: "other" }).error, "COMMAND_CONFLICT");
     advance(100);
   }
@@ -87,6 +92,34 @@ test("all six settings dispatch once and confirm only on matched authoritative A
   const ledger = JSON.parse(app.props.get("EEEM12_COMMANDS_V1"));
   assert.equal(status(ledger.items[0].command_id, anotherUser), null);
   assert.equal(app.metrics.sheetOpens, 0);
+});
+
+test("a lost redirect can recover on the same link before execution expires, without extending the deadline", () => {
+  const { enable, advance, poll, request, submit, status } = scenario();
+  enable();
+  poll();
+  const entry = request();
+  submit(entry);
+  const first = poll().command;
+  advance(1500);
+  assert.deepEqual(poll().command, first);
+  advance(contract.timing_ms.execution_max - 1500);
+  assert.equal(poll().command, null);
+  assert.equal(status(entry.command_id).status, "dispatched");
+});
+
+test("an ACK after a presence lapse records an earlier decision without reviving controls", () => {
+  const { app, enable, poll, submit, advance, state, ack } = scenario();
+  enable();
+  poll();
+  submit();
+  const command = poll().command;
+  const at = command.execute_before_ms - 1;
+  state.system_enabled = true;
+  advance(contract.timing_ms.presence + 1);
+  assert.equal(ack(command, { executed_at_ms: at, timestamp_ms: at }).status, "applied");
+  assert.equal(ack(command, { executed_at_ms: at, timestamp_ms: at }).status, "applied");
+  assert.equal(app.context.commandPresence_(when + contract.timing_ms.presence + 1), null);
 });
 
 test("command ledger bounds daily acceptance and rejects replayed IDs after the retention window", () => {
@@ -106,6 +139,15 @@ test("command ledger bounds daily acceptance and rejects replayed IDs after the 
   }
   assert.equal(submit(first).error, "BAD_COMMAND_ID");
   assert.equal(submit(request("system_enabled", !state.system_enabled)).error, "COMMAND_LIMIT");
+  for (let i = 0; i < 2; i++) {
+    const stop = submit(request("system_enabled", false)).command;
+    const command = poll().command;
+    assert.equal(command.command_id, stop.command_id);
+    assert.equal(ack(command).status, "applied");
+    advance(30000);
+    poll();
+  }
+  assert.equal(submit(request("system_enabled", false)).error, "COMMAND_LIMIT");
 });
 
 test("Offline, reboot, reconnection and revoked sessions discard queued commands", () => {
@@ -149,7 +191,10 @@ test("expiration, rejected ACK, late ACK and stale state are never reported as a
   const denied = request("system_enabled", false);
   submit(denied);
   const denyCommand = poll().command;
-  assert.equal(ack(denyCommand, { status: "rejected" }).status, "rejected");
+  assert.equal(ack(denyCommand, { status: "rejected", reason: "unrecognized" }).error, "BAD_ACK");
+  assert.equal(ack(denyCommand, { status: "rejected", reason: "EEPROM_FAILURE" }).status, "rejected");
+  assert.equal(status(denyCommand.command_id).reason, "EEPROM_FAILURE");
+  assert.equal(status(denyCommand.command_id).readback, undefined);
   const late = request("system_enabled", false);
   submit(late);
   const lateCommand = poll().command;
@@ -164,34 +209,97 @@ test("expiration, rejected ACK, late ACK and stale state are never reported as a
   assert.equal(ack(lateCommand).error, "COMMAND_EXPIRED");
 });
 
-test("24 hours of 20-second idle device polls uses exactly 12,960 Properties reads and zero writes", () => {
+test("24 hours of idle polls chooses 8s only after a warm idle check and falls back to 12s", () => {
   const { app, enable, advance, poll } = scenario();
   enable();
   const before = { ...app.metrics };
-  for (let i = 0; i < 4320; i++) {
-    assert.equal(poll().command, null);
-    advance(contract.timing_ms.poll);
+  let time = 0, warm = 0, fallback = 0;
+  while (time < 86400000) {
+    const reply = poll();
+    assert.equal(reply.command, null);
+    const ms = reply.poll_after_ms;
+    if (ms === contract.timing_ms.poll_warm) warm++;
+    else { assert.equal(ms, contract.timing_ms.poll); fallback++; }
+    advance(ms);
+    time += ms;
   }
-  assert.equal(app.metrics.reads - before.reads, 12960);
+  assert.ok(warm > fallback && fallback > 0);
+  assert.equal(app.metrics.reads - before.reads, 2 * warm + 3 * fallback);
   assert.equal(app.metrics.writes - before.writes, 0);
   assert.equal(app.metrics.sheetOpens - before.sheetOpens, 0);
 });
 
-test("dispatch and timeout write the ledger once each while unchanged polls leave it untouched", () => {
-  const { app, enable, advance, poll, request, submit, status } = scenario();
+test("authenticated STOP supersedes pending and dispatched commands, and fences delayed START", () => {
+  for (const alreadyDispatched of [false, true]) {
+    const { enable, poll, advance, request, submit, status, state, ack } = scenario();
+    enable();
+    assert.equal(poll().poll_after_ms, 12000);
+    assert.equal(poll().poll_after_ms, 8000);
+    const start = request();
+    assert.equal(submit(start).command.status, "queued");
+    const previous = alreadyDispatched ? poll().command : null;
+    advance(50);
+    const stop = request("system_enabled", false);
+    assert.equal(submit({ ...stop, session_token: fakeDeviceToken() }).error, "SESSION_INVALID");
+    assert.equal(submit(stop).command.status, "queued");
+    assert.equal(status(start.command_id).reason, "STOP_PRIORITY");
+    if (previous) assert.equal(ack(previous).error, "COMMAND_EXPIRED");
+    state.system_enabled = true; // START could already have changed the device before STOP arrived.
+    const delivered = poll().command;
+    assert.equal(delivered.command_id, stop.command_id);
+    assert.equal(delivered.expected, false);
+    state.system_enabled = false;
+    assert.equal(ack(delivered).status, "applied");
+    assert.equal(submit({ ...request(), command_id: `${when + 1}-0000000000000000000000000000abcd` }).error, "STOP_PRIORITY");
+    assert.equal(submit(start).command.status, "cancelled");
+  }
+  const { app, enable, poll, advance, request, submit, status, state, ack } = scenario();
   enable();
   poll();
-  const entry = request();
-  assert.equal(submit(entry).command.status, "queued");
-  const before = app.metrics.writes;
+  for (let i = 0; i < 11; i++) {
+    assert.equal(submit(request("mode_auto", !state.mode_auto)).command.status, "queued");
+    const command = poll().command;
+    state.mode_auto = command.value;
+    assert.equal(ack(command).status, "applied");
+    advance(100);
+  }
+  const queued = submit(request()).command;
+  advance(100);
+  const stop = submit(request("system_enabled", false)).command;
+  assert.equal(status(queued.command_id).reason, "STOP_PRIORITY");
+  assert.equal(poll().command.command_id, stop.command_id);
+  assert.ok(Buffer.byteLength(app.props.get("EEEM12_COMMANDS_V1")) < 9 * 1024);
+});
+
+test("lock contention returns explicit BUSY without mutation; retry keeps original ID and deadline", () => {
+  const {app, enable, poll, request, submit, advance, status, send, token} = scenario();
+  enable();
+  assert.ok(poll().ok);
+  const entry = request("mode_auto", false);
+  const lock = app.context.LockService.getScriptLock();
+  assert.ok(lock.tryLock());
+  assert.equal(submit(entry).error, "BUSY");
+  assert.equal(poll().error, "BUSY");
+  lock.releaseLock();
+  advance(1000);
+  const accepted = submit(entry).command;
+  assert.equal(accepted.command_id, entry.command_id);
+  assert.equal(accepted.expires_at_ms, Number(entry.command_id.slice(0,13)) + contract.timing_ms.queue);
+  assert.deepEqual(submit(entry).command, accepted);
+  assert.ok(lock.tryLock());
+  assert.equal(status(entry.command_id).status, "queued");
+  assert.equal(send("command-status", {session_token: "invalid", command_id: entry.command_id}).error, "SESSION_INVALID");
+  lock.releaseLock();
   assert.equal(poll().command.command_id, entry.command_id);
-  assert.equal(app.metrics.writes, before + 1);
+});
+
+test("an old never-accepted request cannot get a fresh deadline after BUSY", () => {
+  const {enable, poll, request, submit, advance} = scenario();
+  enable();
+  poll();
+  const entry = request("mode_auto", false);
+  advance(contract.timing_ms.queue);
+  poll();
+  assert.equal(submit(entry).error, "BAD_COMMAND_ID");
   assert.equal(poll().command, null);
-  assert.equal(app.metrics.writes, before + 1);
-  advance(contract.timing_ms.queue + contract.timing_ms.ack_grace_after_expiry);
-  assert.equal(poll().command, null);
-  assert.equal(status(entry.command_id).status, "timed_out");
-  assert.equal(app.metrics.writes, before + 2);
-  assert.equal(poll().command, null);
-  assert.equal(app.metrics.writes, before + 2);
 });

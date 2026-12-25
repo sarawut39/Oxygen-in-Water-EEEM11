@@ -6,27 +6,46 @@ export type HistoryAlarm = {
 };
 export type Session = { token: string; expiresAt: number };
 export const sessionError = "SESSION_INVALID";
-const commandErrors = ["CONTROL_DISABLED", "DEVICE_OFFLINE", "COMMAND_BUSY", "COMMAND_LIMIT",
-  "BAD_COMMAND", "BAD_COMMAND_ID", "COMMAND_CONFLICT", "STATE_CHANGED"];
+export const benchControlRevision = "bench-control-4-latency-3";
+const commandErrors = ["CONTROL_DISABLED", "DEVICE_OFFLINE", "COMMAND_BUSY", "COMMAND_LIMIT", "STOP_PRIORITY",
+  "BAD_COMMAND", "BAD_COMMAND_ID", "COMMAND_CONFLICT", "STATE_CHANGED", "QUOTA_EXHAUSTED", "BUSY"];
 const commandStates = ["queued", "dispatched", "applied", "rejected", "cancelled", "expired", "timed_out"] as const;
-export type CommandResult = { status: (typeof commandStates)[number]; reason?: string };
+export type CommandResult = { status: (typeof commandStates)[number]; reason?: string; readback?: unknown; createdAt?: number };
 
 export class HistoryApi {
   constructor(private readonly url: string) {}
 
-  async verifyTransport() {
-    const response = await fetch(this.url, {
-      credentials: "omit",
-      cache: "no-store",
-      referrerPolicy: "no-referrer",
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok || !response.headers.get("Content-Type")?.includes("application/json")) {
+  async verifyTransport(onRetry: () => void = () => {}) {
+    const scope = new URL(this.url);
+    scope.searchParams.set("action", "production-scope");
+    let response: Response | undefined;
+    // A congested Google redirect can exceed the first request budget.
+    // Repeat the read-only health request; never retry a wrong TEST identity.
+    for (const delay of [0, 500, 1500]) {
+      if (delay) {
+        onRetry();
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      }
+      response = await fetch(scope, {
+        credentials: "omit",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        signal: AbortSignal.timeout(10_000),
+      }).catch(() => undefined);
+      if (response && response.status !== 429 && response.status < 500) break;
+      if (response?.body) await response.body.cancel().catch(() => {});
+    }
+    if (!response?.ok || !response.headers.get("Content-Type")?.includes("application/json")) {
       throw new Error("HTTPS_UNAVAILABLE");
     }
     const health: unknown = await response.json();
-    if (!isObject(health) || health.ok !== true || health.protocol_version !== 1 ||
-      health.transport !== "https-telemetry") throw new Error("HTTPS_UNAVAILABLE");
+    if (!isObject(health) || health.ok !== true ||
+      health.protocol_version !== 1 ||
+      health.environment !== "production" ||
+      health.transport !== "https-telemetry" ||
+      health.spreadsheet_sha256 !== "5ffe3e7ce24eee392528db5786546be25f76bbc4fb6b3aeb4717fbf12019a207" ||
+      health.production_revision !== "eeem11-production-1")
+      throw new Error("HTTPS_UNAVAILABLE");
   }
 
   private async post(body: Record<string, unknown>, options: { keepalive?: boolean; signal?: AbortSignal } = {}) {
@@ -77,7 +96,8 @@ export class HistoryApi {
       throw new Error("HTTPS_UNAVAILABLE");
     }
     return { status: value.status as CommandResult["status"],
-      ...(typeof value.reason === "string" ? { reason: value.reason } : {}) };
+      ...(typeof value.reason === "string" ? { reason: value.reason } : {}), readback: value.readback,
+      ...(epoch(value.created_at_ms) ? { createdAt: value.created_at_ms } : {}) };
   }
 
   async login(password: string): Promise<Session> {

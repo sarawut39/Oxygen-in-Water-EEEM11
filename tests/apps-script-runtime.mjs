@@ -22,22 +22,35 @@ export function runtime({
 } = {}) {
   let offset = 0;
   let locked = false;
+  let quotaBlocked = false;
   const props = new Map([
     ["SPREADSHEET_ID", "test-workbook"],
     ["DEVICE_TOKEN_HASH", hash(fakeDeviceToken())],
     ["WEBSITE_PASSWORD_VERIFIER", websitePassword === fakeWebsitePassword() ? verifier : websiteVerifier(websitePassword)],
   ]);
-  const metrics = { reads: 0, writes: 0, sheetOpens: 0 };
+  const metrics = { reads: 0, writes: 0, sheetOpens: 0, lockedSheetOpens: 0 };
+  const diagnostics = [];
   const cache = new Map();
   const sheets = new Map();
   const triggers = [];
   const properties = {
-    getProperty: (key) => { metrics.reads++; return props.get(key); },
-    setProperty: (key, value) => { metrics.writes++; return props.set(key, value); },
+    getProperty: (key) => {
+      if (quotaBlocked) throw new Error("Service invoked too many times for one day: properties");
+      metrics.reads++;
+      return props.get(key);
+    },
+    setProperty: (key, value) => {
+      if (quotaBlocked) throw new Error("Service invoked too many times for one day: properties");
+      metrics.writes++;
+      return props.set(key, value);
+    },
   };
   const cacheApi = {
-    get: (key) => cache.get(key),
-    put: (key, value) => cache.set(key, value),
+    get: (key) => {
+      const entry = cache.get(key);
+      return entry?.expiresAt > clock() + offset ? entry.value : undefined;
+    },
+    put: (key, value, seconds) => cache.set(key, { value, expiresAt: clock() + offset + seconds * 1000 }),
     remove: (key) => cache.delete(key),
   };
   const insertSheet = (name) => {
@@ -79,6 +92,7 @@ export function runtime({
     return sheet;
   };
   const context = createContext({
+    console: { info: (line) => { if (diagnostics.length < 10000) diagnostics.push(JSON.parse(line)); } },
     Date: class extends Date { static now() { return clock() + offset; } },
     PropertiesService: { getScriptProperties: () => properties },
     CacheService: { getScriptCache: () => cacheApi },
@@ -86,6 +100,7 @@ export function runtime({
       openById: (id) => {
         assert.equal(id, "test-workbook");
         metrics.sheetOpens++;
+        if (locked) metrics.lockedSheetOpens++;
         return { getId: () => id, insertSheet, getSheetByName: (name) => sheets.get(name) };
       },
       flush() {},
@@ -135,5 +150,6 @@ export function runtime({
   const sensor = (record_id, data) => post({
     action: "device-telemetry", device_token: fakeDeviceToken(), record_id, data,
   });
-  return { context, post, login, sensor, sheets, props, triggers, metrics, advance: (ms) => { offset += ms; } };
+  return { context, post, login, sensor, sheets, props, triggers, metrics, diagnostics, advance: (ms) => { offset += ms; },
+    blockProperties: (limit) => { quotaBlocked = limit; } };
 }

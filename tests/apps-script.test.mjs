@@ -172,6 +172,7 @@ test("latest bootstraps the newest valid legacy Sheets row and retries an interr
   app.sensor("saved", first);
   app.sensor("backfill", telemetry(when - day, { boot_id: "old" }));
   app.props.delete("EEEM12_LATEST_TELEMETRY_V1");
+  app.context.clearBenchReadCachesEEEM12();
   assert.deepEqual(latest().reading, first);
   const next = telemetry(when, { seq: 2, do_mg_l: 6.2 });
   const props = app.context.PropertiesService.getScriptProperties();
@@ -201,32 +202,35 @@ test("retention preserves a preview and removes the expired latest snapshot from
   assert.equal(JSON.parse(app.props.get("EEEM12_LATEST_TELEMETRY_V1")).row, null);
 });
 
-test("TEST attestation requires an exact Sheet property binding and exposes only its digest", () => {
+test("Production rejects TEST attestation regardless of property binding", () => {
   const app = runtime();
   const request = { parameter: { action: "verification-scope" } };
-  assert.deepEqual(app.context.doGet(request), { ok: false, error: "BAD_ACTION" });
-  app.props.set("VERIFICATION_SPREADSHEET_ID", "another-workbook");
-  assert.deepEqual(app.context.doGet(request), { ok: false, error: "BAD_ACTION" });
-  app.props.set("VERIFICATION_SPREADSHEET_ID", "test-workbook");
-  const scope = app.context.doGet(request);
-  assert.equal(scope.transport, "https-telemetry");
-  assert.equal(scope.environment, "test");
-  assert.equal(scope.spreadsheet_sha256, hash("test-workbook"));
-  assert.ok(!JSON.stringify(scope).includes("test-workbook"));
+  for (const value of ["another-workbook", "test-workbook"]) {
+    app.props.set("VERIFICATION_SPREADSHEET_ID", value);
+    assert.deepEqual(app.context.doGet(request), {
+      ok: false, error: "BAD_ACTION"
+    });
+  }
 });
 
-test("poll quota model: 30-second latest uses exactly three Properties reads and no Sheet operation per hit", () => {
+test("latest cache hits avoid Properties and Sheets; eviction and logout retain authoritative checks", () => {
   const app = runtime();
   app.context.setupEEEM12();
   app.sensor("first", telemetry(when));
   const { session_token } = app.login();
+  assert.equal(app.post({action: "latest", session_token}).ok, true);
   const before = { ...app.metrics };
   for (let index = 0; index < 2880; index++) {
     assert.equal(app.post({ action: "latest", session_token }).ok, true);
   }
   assert.equal(app.metrics.sheetOpens - before.sheetOpens, 0);
   assert.equal(app.metrics.writes - before.writes, 0);
-  assert.equal(app.metrics.reads - before.reads, 8640);
+  assert.equal(app.metrics.reads - before.reads, 0);
+  app.context.clearBenchReadCachesEEEM12();
+  assert.equal(app.post({action: "latest", session_token}).ok, true);
+  assert.equal(app.metrics.reads - before.reads, 3);
+  assert.equal(app.post({action: "logout", session_token}).ok, true);
+  assert.equal(app.post({action: "latest", session_token}).error, "SESSION_INVALID");
 });
 
 test("alarm ingestion binds the credential and device, retains clear transitions and rejects conflicting retries", () => {
@@ -279,4 +283,20 @@ test("read-only session credentials cannot write telemetry even when supplied in
     record_id: "without-device-role", data: telemetry(when) });
   assert.equal(result.error, "AUTH_INVALID");
   assert.equal(app.sheets.get("Sensor_History").rows.length, 1);
+});
+
+test("authenticated display reads need no command lock after session cache is warm", () => {
+  const app = runtime();
+  app.context.setupEEEM12();
+  const {session_token} = app.login();
+  const sample = telemetry(when, {do_mg_l:4.2});
+  assert.ok(app.sensor("history-lock-probe", sample).ok);
+  assert.ok(app.post({action:"latest", session_token}).ok);
+  const lock = app.context.LockService.getScriptLock();
+  assert.ok(lock.tryLock());
+  try {
+    const history = app.post({action:"history", session_token, seconds:600});
+    assert.deepEqual(history.points, [{time:when, value:4.2}]);
+    assert.ok(app.post({action:"alarms", session_token}).ok);
+  } finally { lock.releaseLock(); }
 });

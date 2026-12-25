@@ -82,13 +82,28 @@ test("a newer ESP32 reading blocks a command based on an older Blynk setting", (
   const device = new DeviceState();
   const next = telemetry(when + 1000, { system_enabled: true, seq: 2 });
   const control = { boot_id: next.boot_id, connection_id: "link", seen_at_ms: when,
-    valid_until_ms: when + 28000, state_at_ms: when, state: reading };
+    valid_until_ms: when + 28000, state_at_ms: when, state: { ...reading, alarm_active: false } };
   const parse = (heartbeat) => parseLatest({ server_time_ms: when + 1000, received_at_ms: when + 1000,
     reading: next, control: heartbeat }, deviceId);
   device.accept(parse(control), 1000);
-  assert.equal(device.controls(1000), null);
+  assert.equal(device.settingConflict("system_enabled", device.controls(1000)), true);
+  assert.equal(device.settingConflict("freq_select", device.controls(1000)), false);
   assert.equal(device.display(device.view(1000).reading).system_enabled, true);
-  device.accept(parse({ ...control, state_at_ms: when + 1000, state: next }), 1000);
+  device.accept(parse({ ...control, state_at_ms: when + 1000, state: { ...next, alarm_active: false } }), 1000);
   assert.equal(device.controls(1000).state.system_enabled, true);
   assert.equal(device.controls(28000), null);
+});
+
+test("late latest responses leave fresh telemetry visible but do not authorize a near-expiry link", () => {
+  const device = new DeviceState();
+  const heartbeat = { boot_id: reading.boot_id, connection_id: "link", seen_at_ms: when - 24000,
+    valid_until_ms: when + 4000, state_at_ms: when, state: { ...reading, alarm_active: false } };
+  const latest = parseLatest({ server_time_ms: when, received_at_ms: when, reading, control: heartbeat }, deviceId);
+  device.accept(latest, 3000, 3000);
+  assert.equal(device.controls(3000), null);
+  assert.equal(device.view(3000).status, "live");
+  const renewed = { ...heartbeat, seen_at_ms: when, valid_until_ms: when + 28000 };
+  device.accept(parseLatest({ server_time_ms: when, received_at_ms: when, reading, control: renewed }, deviceId),
+    3200, 200);
+  assert.equal(device.controls(3200).connection_id, "link");
 });

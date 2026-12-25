@@ -19,32 +19,53 @@ const HISTORY_PERIODS = [600, 3600, 43200, 86400, 604800, 2592000];
 const SESSION_PROPERTY = "EEEM12_SESSIONS_V2";
 const THROTTLE_PROPERTY = "EEEM12_LOGIN_LIMIT_V1";
 const LATEST_PROPERTY = "EEEM12_LATEST_TELEMETRY_V1";
+const READ_SESSIONS_CACHE = "eeem12-latency-2-read-sessions";
+const LATEST_CACHE = "eeem12-latency-2-latest";
+const LATEST_RECORD_CACHE = "eeem12-latest-record-v2";
 const RETENTION_HANDLER = "pruneHistoryEEEM12";
 const TEXT_ESCAPE = "\u200b";
 
 function doGet(e) {
   const health = { ok: true, service: "Oxygen EEEM12 API", protocol_version: 1, transport: "https-telemetry" };
-  if (e && e.parameter && e.parameter.action === "verification-scope") {
-    const props = PropertiesService.getScriptProperties();
-    const expected = props.getProperty("VERIFICATION_SPREADSHEET_ID");
-    if (!expected || expected !== props.getProperty("SPREADSHEET_ID")) return json_({ ok: false, error: "BAD_ACTION" });
+  if (e && e.parameter && e.parameter.action === "production-scope") {
     try {
+      const props = PropertiesService.getScriptProperties();
       const book = workbook_(props);
-      if (book.getId() !== expected) return json_({ ok: false, error: "BAD_ACTION" });
-      return json_({ ...health, environment: "test", spreadsheet_sha256: digest_(book.getId()) });
+      const hash = digest_(book.getId());
+
+      if (hash !== "5ffe3e7ce24eee392528db5786546be25f76bbc4fb6b3aeb4717fbf12019a207") {
+        return json_({ ok: false, error: "BAD_ACTION" });
+      }
+
+      return json_({
+        ...health,
+        environment: "production",
+        spreadsheet_sha256: hash,
+        production_revision: "eeem11-production-1"
+      });
     } catch (_) {
       return json_({ ok: false, error: "INTERNAL" });
     }
   }
+
+  if (e && e.parameter && e.parameter.action === "verification-scope") {
+    return json_({ ok: false, error: "BAD_ACTION" });
+  }
   return json_(health);
 }
 
+let requestDiagnostic_ = null;
+
 function doPost(e) {
+  const started = Date.now();
+  requestDiagnostic_ = { id: Utilities.getUuid(), endpoint: "bad-request" };
+  let outcome = "complete";
   try {
     const body = parseBody_(e);
     const props = PropertiesService.getScriptProperties();
     const now = Date.now();
     const action = body.action;
+    if (["login", "logout", "session", "latest", "history", "alarms", "command-submit", "command-status", "device-command-poll", "device-command-ack", "device-telemetry", "device-alarm"].includes(action)) requestDiagnostic_.endpoint = action;
     if (action === "login") return json_(login_(props, body.password, now));
     if (action === "command-submit" || action === "command-status" ||
         action === "device-command-poll" || action === "device-command-ack") {
@@ -56,7 +77,8 @@ function doPost(e) {
     }
     if (action === "logout") return json_(logout_(props, body.session_token, now));
     if (action === "session" || action === "latest" || action === "history" || action === "alarms") {
-      const session = requireSession_(props, body.session_token, now);
+      const session = action === "session" ? requireSession_(props, body.session_token, now) :
+        requireReadSession_(props, body.session_token, now);
       if (action === "session") return json_({
         ok: true, expires_at_ms: session.expiry,
       });
@@ -76,7 +98,13 @@ function doPost(e) {
     }
     fail_("BAD_ACTION");
   } catch (error) {
-    return json_({ ok: false, error: error instanceof ApiError_ ? error.message : "INTERNAL" });
+    const quota = /quota|service invoked too many times|service using too much computer time|the limit has been exceeded/i;
+    outcome = error instanceof ApiError_ ? error.message :
+      quota.test(String((error == null ? undefined : error.message) || "")) ? "QUOTA_EXHAUSTED" : "INTERNAL";
+    return json_({ ok: false, error: outcome });
+  } finally {
+    console.info(JSON.stringify({event: "api-execution", request_id: requestDiagnostic_.id, endpoint: requestDiagnostic_.endpoint, result: outcome, duration_ms: Date.now() - started}));
+    requestDiagnostic_ = null;
   }
 }
 
@@ -137,10 +165,21 @@ function verifyWebsitePassword_(password, saltHex, expected) {
     if (derived) derived.fill(0);
   }
 }
-function withLock_(work) {
+function withLock_(operation, work) {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(3000)) fail_("BUSY");
-  try { return work(); } finally { lock.releaseLock(); }
+  const started = Date.now();
+  const diagnostic = requestDiagnostic_ || {id: Utilities.getUuid(), endpoint: operation};
+  if (!lock.tryLock(3000)) {
+    console.info(JSON.stringify({event: "script-lock", request_id: diagnostic.id, endpoint: diagnostic.endpoint, operation, result: "BUSY", held_ms: 0, wait_ms: Date.now() - started}));
+    fail_("BUSY");
+  }
+  const acquired = Date.now();
+  try { return work(); } finally {
+    lock.releaseLock();
+    const ended = Date.now();
+    console.info(JSON.stringify({event: "script-lock", request_id: diagnostic.id, endpoint: diagnostic.endpoint, operation, result: "released",
+        wait_ms: acquired - started, held_ms: ended - acquired}));
+  }
 }
 function getState_(props, name) {
   const value = props.getProperty(name);
@@ -161,7 +200,7 @@ function login_(props, password, now) {
   if (!parts) fail_("UNCONFIGURED");
 
   // Reserve a rate-limit slot before deriving the password, without holding the lock during PBKDF2.
-  const windowUntil = withLock_(() => {
+  const windowUntil = withLock_("login_", () => {
     const prior = getState_(props, THROTTLE_PROPERTY);
     const window = prior.until > now ? prior : { until: now + LOGIN_WINDOW_MS, failures: 0 };
     if (window.failures >= 12) fail_("RATE_LIMITED");
@@ -171,7 +210,7 @@ function login_(props, password, now) {
   });
   if (!websitePassword_(password) || !verifyWebsitePassword_(password, parts[1], parts[2])) fail_("AUTH_INVALID");
 
-  return withLock_(() => {
+  return withLock_("login_", () => {
     if (props.getProperty("WEBSITE_PASSWORD_VERIFIER") !== verifier) fail_("AUTH_INVALID");
     const window = getState_(props, THROTTLE_PROPERTY);
     if (window.until === windowUntil && window.failures > 0) {
@@ -184,23 +223,45 @@ function login_(props, password, now) {
     const token = [Utilities.getUuid(), Utilities.getUuid(), Utilities.getUuid()].join("").replace(/-/g, "");
     const expiry = issuedAt + SESSION_MS;
     sessions[digest_("oxycloud-session-v2." + token)] = { expiry };
-    props.setProperty(SESSION_PROPERTY, JSON.stringify(sessions));
+    saveSessions_(props, sessions);
     return { ok: true, session_token: token, expires_at_ms: expiry };
   });
 }
-function requireSession_(props, token, now) {
+function sessionKey_(token) {
   if (typeof token !== "string" || !/^[0-9a-f]{96}$/.test(token)) fail_("SESSION_INVALID");
-  const key = digest_("oxycloud-session-v2." + token);
+  return digest_("oxycloud-session-v2." + token);
+}
+function requireSession_(props, token, now) {
+  const key = sessionKey_(token);
   const session = getState_(props, SESSION_PROPERTY)[key];
   if (!validSession_(session, now)) fail_("SESSION_INVALID");
   return { key, ...session };
 }
+function requireReadSession_(props, token, now) {
+  const key = sessionKey_(token);
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get(READ_SESSIONS_CACHE);
+  const sessions = cached ? JSON.parse(cached) : withLock_("requireReadSession_", () => {
+    const current = cache.get(READ_SESSIONS_CACHE);
+    if (current) return JSON.parse(current);
+    const saved = getState_(props, SESSION_PROPERTY);
+    cache.put(READ_SESSIONS_CACHE, JSON.stringify(saved), 300);
+    return saved;
+  });
+  const session = sessions[key];
+  if (!validSession_(session, now)) fail_("SESSION_INVALID");
+  return session;
+}
+function saveSessions_(props, sessions) {
+  CacheService.getScriptCache().remove(READ_SESSIONS_CACHE);
+  props.setProperty(SESSION_PROPERTY, JSON.stringify(sessions));
+}
 function logout_(props, token, now) {
-  return withLock_(() => {
+  return withLock_("logout_", () => {
     const session = requireSession_(props, token, now);
     const sessions = cleanSessions_(getState_(props, SESSION_PROPERTY), now);
     delete sessions[session.key];
-    props.setProperty(SESSION_PROPERTY, JSON.stringify(sessions));
+    saveSessions_(props, sessions);
     return { ok: true };
   });
 }
@@ -231,7 +292,7 @@ function sheet_(book, name, headers, setup) {
   return sheet;
 }
 function setupEEEM12() {
-  return withLock_(() => {
+  return withLock_("setupEEEM12", () => {
     const book = workbook_(PropertiesService.getScriptProperties());
     sheet_(book, "Sensor_History", SENSOR_HEADERS, true);
     sheet_(book, "Alarm_History", ALARM_HEADERS, true);
@@ -278,8 +339,12 @@ function validLatestRow_(row, now) {
   }
 }
 function latestRecord_(props, bookId) {
-  const saved = getState_(props, LATEST_PROPERTY);
-  return saved.bookId === bookId ? saved.row : undefined;
+  const cache = CacheService.getScriptCache();
+  const hot = cache.get(LATEST_RECORD_CACHE);
+  const saved = hot ? JSON.parse(hot) : getState_(props, LATEST_PROPERTY);
+  if (saved.bookId !== bookId) return undefined;
+  if (!hot) cache.put(LATEST_RECORD_CACHE, JSON.stringify(saved), 120);
+  return saved.row;
 }
 function newerTelemetry_(row, prior) {
   return !prior || (row[3] === prior[3] ? row[0] >= prior[0] && row[6] > prior[6] : row[0] > prior[0]);
@@ -303,25 +368,39 @@ function bootstrapLatest_(props, bookId, sheet, now) {
       candidates.splice(best, 1);
     }
   }
-  props.setProperty(LATEST_PROPERTY, JSON.stringify({ bookId, row }));
+  saveLatest_(props, bookId, row);
   return row;
 }
+function saveLatest_(props, bookId, row) {
+  const cache = CacheService.getScriptCache();
+  cache.remove(LATEST_CACHE);
+  cache.remove(LATEST_RECORD_CACHE);
+  const saved = JSON.stringify({ bookId, row });
+  props.setProperty(LATEST_PROPERTY, saved);
+  cache.put(LATEST_RECORD_CACHE, saved, 120);
+  cache.put(LATEST_CACHE, JSON.stringify(row), 120);
+}
 function latestTelemetry_(props, now) {
-  const bookId = props.getProperty("SPREADSHEET_ID");
-  if (!bookId) fail_("UNCONFIGURED");
-  const saved = latestRecord_(props, bookId);
-  if (saved !== undefined) return validLatestRow_(saved, now) ? saved : null;
-  return withLock_(() => {
-    const current = latestRecord_(props, bookId);
-    if (current !== undefined) return validLatestRow_(current, now) ? current : null;
-    return bootstrapLatest_(props, bookId, sheet_(SpreadsheetApp.openById(bookId), "Sensor_History", SENSOR_HEADERS), now);
+  const cache = CacheService.getScriptCache();
+  const hot = cache.get(LATEST_CACHE);
+  const row = hot ? JSON.parse(hot) : withLock_("latestTelemetry_", () => {
+    const cached = cache.get(LATEST_CACHE);
+    if (cached) return JSON.parse(cached);
+    const bookId = props.getProperty("SPREADSHEET_ID");
+    if (!bookId) fail_("UNCONFIGURED");
+    const saved = latestRecord_(props, bookId);
+    if (saved === undefined) return bootstrapLatest_(props, bookId,
+      sheet_(SpreadsheetApp.openById(bookId), "Sensor_History", SENSOR_HEADERS), now);
+    cache.put(LATEST_CACHE, JSON.stringify(saved), 120);
+    return saved;
   });
+  return validLatestRow_(row, now) ? row : null;
 }
 function rememberTelemetry_(props, bookId, sheet, row, now) {
   let latest = latestRecord_(props, bookId);
   if (latest === undefined) latest = bootstrapLatest_(props, bookId, sheet, now);
   if (!validLatestRow_(latest, now) || newerTelemetry_(row, latest)) {
-    props.setProperty(LATEST_PROPERTY, JSON.stringify({ bookId, row }));
+    saveLatest_(props, bookId, row);
   }
 }
 function escapeText_(value) {
@@ -342,11 +421,13 @@ function writeDevice_(props, body, now, alarm) {
   const record = body.record_id;
   if (!id_(record)) fail_("INVALID_RECORD_ID");
   const row = alarm ? alarmRow_(body.data, record, now) : telemetryRow_(body.data, record, now);
-  return withLock_(() => {
-    const bookId = props.getProperty("SPREADSHEET_ID");
-    if (!bookId) fail_("UNCONFIGURED");
-    const book = SpreadsheetApp.openById(bookId);
-    const sheet = alarm ? sheet_(book, "Alarm_History", ALARM_HEADERS) : sheet_(book, "Sensor_History", SENSOR_HEADERS);
+  // Resolve and validate the read-only sheet metadata before acquiring the journal lock.
+  const bookId = props.getProperty("SPREADSHEET_ID");
+  if (!bookId) fail_("UNCONFIGURED");
+  const book = SpreadsheetApp.openById(bookId);
+  const sheet = alarm ? sheet_(book, "Alarm_History", ALARM_HEADERS) : sheet_(book, "Sensor_History", SENSOR_HEADERS);
+  return withLock_("writeDevice_", () => {
+    if (props.getProperty("SPREADSHEET_ID") !== bookId) fail_("UNCONFIGURED");
     const last = sheet.getLastRow();
     const match = last > 1 && sheet.getRange(2, alarm ? 4 : 5, last - 1, 1)
       .createTextFinder(record).matchEntireCell(true).matchCase(true).findNext();
@@ -371,14 +452,14 @@ function cachedRead_(key, now, ttl, load) {
   const cacheKey = "eeem12-v1-" + key + "-" + Math.floor(now / (ttl * 1000));
   const value = cache.get(cacheKey);
   if (value) return JSON.parse(value);
-  return withLock_(() => {
-    const current = cache.get(cacheKey);
-    if (current) return JSON.parse(current);
-    const result = load();
-    const serialized = JSON.stringify(result);
-    if (serialized.length <= 30000) cache.put(cacheKey, serialized, ttl);
-    return result;
-  });
+  // History and alarms are display-only snapshots. Do not hold the command
+  // journal lock while waiting for large Sheets reads.
+  const result = load();
+  const current = cache.get(cacheKey);
+  if (current) return JSON.parse(current);
+  const serialized = JSON.stringify(result);
+  if (serialized.length <= 30000) cache.put(cacheKey, serialized, ttl);
+  return result;
 }
 
 function readHistory_(props, seconds, now) {
@@ -387,18 +468,14 @@ function readHistory_(props, seconds, now) {
   const start = now - seconds * 1000;
   const points = [];
   if (count > 0) {
-    const times = sheet.getRange(2, 1, count, 3).getValues();
-    const inScope = ([t, , device]) => device === DEVICE_ID && epoch_(t) && t >= start && t <= now;
-    const first = times.findIndex(inScope);
-    if (first !== -1) {
-      let last = times.length - 1;
-      while (last > first && !inScope(times[last])) last--;
-      const values = sheet.getRange(first + 2, SENSOR_HEADERS.indexOf("do_mg_l") + 1, last - first + 1, 1).getValues();
-      for (let i = first; i <= last; i++) {
-        const t = times[i][0];
-        const v = values[i - first][0];
-        if (inScope(times[i]) && finite_(v)) points.push({ time: t, value: v });
-      }
+    // Read time, device and DO together. Retention between separate reads
+    // could otherwise align a timestamp with a different measurement.
+    const doColumn = SENSOR_HEADERS.indexOf("do_mg_l");
+    const snapshot = sheet.getRange(2, 1, count, doColumn + 1).getValues();
+    for (const row of snapshot) {
+      const t = row[0], v = row[doColumn];
+      if (row[2] === DEVICE_ID && epoch_(t) && t >= start && t <= now && finite_(v))
+        points.push({ time: t, value: v });
     }
   }
   return { ok: true, end_ms: now, points: downsample_(points, start, now) };
@@ -453,7 +530,7 @@ function retentionPlan_(sheet, cutoff) {
   return retentionRanges_(rows.map((row) => [row[0], row[width - 1]]), cutoff);
 }
 function runRetention_(dryRun) {
-  return withLock_(() => {
+  return withLock_("runRetention_", () => {
     const deadline = Date.now() + 240000;
     const cutoff = Date.now() - RETENTION_MS;
     const props = PropertiesService.getScriptProperties();
@@ -477,9 +554,17 @@ function runRetention_(dryRun) {
     if (!dryRun) {
       SpreadsheetApp.flush();
       const latest = latestRecord_(props, bookId);
-      if (latest && latest[0] < cutoff) props.setProperty(LATEST_PROPERTY, JSON.stringify({ bookId, row: null }));
+      if (latest && latest[0] < cutoff) saveLatest_(props, bookId, null);
     }
     return { ok: true, dry_run: dryRun, sheets: result };
+  });
+}
+function clearBenchReadCachesEEEM12() {
+  return withLock_("clearBenchReadCachesEEEM12", () => {
+    const cache = CacheService.getScriptCache();
+    cache.remove(READ_SESSIONS_CACHE);
+    cache.remove(LATEST_CACHE);
+    cache.remove(LATEST_RECORD_CACHE);
   });
 }
 function previewRetentionEEEM12() {
@@ -500,7 +585,7 @@ function testRetentionEEEM12() {
 }
 function installRetentionTriggerEEEM12() {
   testRetentionEEEM12();
-  return withLock_(() => {
+  return withLock_("installRetentionTriggerEEEM12", () => {
     const existing = ScriptApp.getProjectTriggers().filter((trigger) =>
       trigger.getHandlerFunction() === RETENTION_HANDLER && trigger.getEventType() === ScriptApp.EventType.CLOCK);
     if (existing.length) {

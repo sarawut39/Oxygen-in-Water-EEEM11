@@ -4,7 +4,7 @@ export const sensors = [
 ] as const;
 const switches = ["system_enabled", "motor_running", "valve_open", "mode_auto", "vfd_manual"] as const;
 export const historySeconds = [600, 3600, 43200, 86400, 604800, 2592000] as const;
-export const pollIntervalMs = 30_000;
+export const pollIntervalMs = 20_000;
 export const staleAfterMs = 120_000;
 export const offlineAfterMs = 150_000;
 const futureToleranceMs = 5_000;
@@ -15,12 +15,11 @@ export type Reading = {
 } & Record<(typeof sensors)[number], number | null> & Record<(typeof switches)[number], boolean>;
 
 export type ControlState = Pick<Reading, "system_enabled" | "mode_auto" | "vfd_manual" | "motor_running" |
-  "valve_open" | "freq_select" | "do_min" | "do_max">;
-export type ControlField = Exclude<keyof ControlState, "motor_running" | "valve_open">;
-const controlFields: ControlField[] = ["system_enabled", "mode_auto", "vfd_manual", "freq_select", "do_min", "do_max"];
+  "valve_open" | "freq_select" | "do_min" | "do_max"> & { alarm_active: boolean };
+export type ControlField = Exclude<keyof ControlState, "motor_running" | "valve_open" | "alarm_active">;
 export type ControlPresence = {
   boot_id: string; connection_id: string; seen_at_ms: number; valid_until_ms: number;
-  state_at_ms: number; state: ControlState;
+  state_at_ms: number; poll_seq?: number; state: ControlState;
 };
 
 export type Latest = { serverTime: number; receivedAt: number; reading: Reading; control?: ControlPresence } |
@@ -66,15 +65,18 @@ function parseControl(value: unknown, bootId: string, now: number): ControlPrese
       !epoch(value.state_at_ms) || value.state_at_ms > now + futureToleranceMs ||
       !isObject(value.state)) return null;
   const state = value.state;
-  if (!switches.every((key) => typeof state[key] === "boolean") ||
+  if (!switches.every((key) => typeof state[key] === "boolean") || typeof state.alarm_active !== "boolean" ||
       (state.freq_select !== 50 && state.freq_select !== 60) ||
       !limit(state.do_min) || !limit(state.do_max) || state.do_min >= state.do_max) return null;
   return {
     boot_id: bootId, connection_id: value.connection_id, seen_at_ms: value.seen_at_ms,
     valid_until_ms: value.valid_until_ms, state_at_ms: value.state_at_ms,
+    ...(typeof value.poll_seq === "number" && Number.isSafeInteger(value.poll_seq) && value.poll_seq >= 0
+      ? { poll_seq: value.poll_seq } : {}),
     state: { system_enabled: state.system_enabled as boolean, mode_auto: state.mode_auto as boolean,
       vfd_manual: state.vfd_manual as boolean, motor_running: state.motor_running as boolean,
-      valve_open: state.valve_open as boolean, freq_select: state.freq_select, do_min: state.do_min, do_max: state.do_max },
+      valve_open: state.valve_open as boolean, freq_select: state.freq_select, do_min: state.do_min, do_max: state.do_max,
+      alarm_active: state.alarm_active },
   };
 }
 
@@ -82,13 +84,14 @@ export class DeviceState {
   private online: boolean | null = null;
   private sample?: Latest;
   private observedAt = 0;
+  private responseLatencyMs = 0;
   private confirmedControl?: ControlPresence;
 
   disconnected() {
     this.online = false;
   }
 
-  accept(latest: Latest, now: number) {
+  accept(latest: Latest, now: number, responseLatencyMs = 0) {
     this.online = true;
     const previous = this.sample?.reading;
     const reading = latest.reading;
@@ -105,6 +108,7 @@ export class DeviceState {
     }
     this.sample = latest;
     this.observedAt = now;
+    this.responseLatencyMs = responseLatencyMs;
     return changed;
   }
 
@@ -112,14 +116,15 @@ export class DeviceState {
     if (!this.sample?.reading || !this.sample.control || this.view(now).status !== "live") return null;
     const serverTime = this.sample.serverTime + Math.max(0, now - this.observedAt);
     const link = this.sample.control;
-    if (serverTime >= link.valid_until_ms) return null;
-    const reading = this.sample.reading;
-    if (reading.timestamp_ms > link.state_at_ms && controlFields.some((field) => {
-      const observed = reading[field];
-      const expected = link.state[field];
-      return finite(observed) && finite(expected) ? Math.abs(observed - expected) > 1e-5 : observed !== expected;
-    })) return null;
+    if (serverTime + this.responseLatencyMs + 1_500 >= link.valid_until_ms) return null;
     return { ...link, serverTime };
+  }
+
+  settingConflict(field: ControlField, link: ControlPresence) {
+    const reading = this.sample?.reading;
+    if (!reading || reading.timestamp_ms <= link.state_at_ms) return false;
+    const fields: ControlField[] = field === "do_min" || field === "do_max" ? ["do_min", "do_max"] : [field];
+    return fields.some((key) => !sameControlValue(reading[key], link.state[key]));
   }
 
   display(reading: Reading | null) {
@@ -138,4 +143,25 @@ export class DeviceState {
     if (estimatedServerTime - reading.timestamp_ms >= staleAfterMs) return { status: "stale", reading: null } as const;
     return { status: "live", reading } as const;
   }
+}
+
+export function sameControlValue(a: unknown, b: unknown) {
+  return finite(a) && finite(b) ? Math.abs(a - b) <= 1e-5 : a === b;
+}
+
+export function controlRejection(field: ControlField, value: boolean | number, state: ControlState) {
+  if (field === "system_enabled" && value === true && state.alarm_active) return "ALARM_ACTIVE";
+  if (field === "mode_auto" && value === false && state.system_enabled && state.vfd_manual &&
+      !state.motor_running && state.alarm_active) return "ALARM_ACTIVE";
+  if (field === "vfd_manual") {
+    if (state.mode_auto) return "MODE_REQUIRED";
+    if (value === true && !state.system_enabled) return "SYSTEM_STOPPED";
+    if (value === true && state.alarm_active) return "ALARM_ACTIVE";
+  }
+  if (field === "freq_select" && value !== 50 && value !== 60) return "INVALID_VALUE";
+  if (field === "do_min" || field === "do_max") {
+    if (!limit(value)) return "INVALID_VALUE";
+    if (field === "do_min" ? value >= state.do_max : value <= state.do_min) return "THRESHOLD_CHANGED";
+  }
+  return null;
 }

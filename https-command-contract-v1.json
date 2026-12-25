@@ -1,8 +1,12 @@
 {
   "command_protocol_version": 1,
+  "bench_control_revision": "bench-control-4-latency-3",
   "device_id": "eem12-01",
   "timing_ms": {
-    "poll": 20000,
+    "poll": 12000,
+    "poll_warm": 8000,
+    "poll_active": 6000,
+    "active_burst": 45000,
     "presence": 28000,
     "queue": 25000,
     "execution_max": 8000,
@@ -15,8 +19,8 @@
     "mode_auto": { "type": "boolean" },
     "vfd_manual": { "type": "boolean" },
     "freq_select": { "enum": [50, 60] },
-    "do_min": { "type": "number", "minimum": 0, "maximum": 20, "step": 0.1 },
-    "do_max": { "type": "number", "minimum": 0, "maximum": 20, "step": 0.1 }
+    "do_min": { "type": "number", "minimum": 0, "maximum": 20 },
+    "do_max": { "type": "number", "minimum": 0, "maximum": 20 }
   },
   "state": {
     "system_enabled": false,
@@ -26,7 +30,8 @@
     "valve_open": false,
     "freq_select": 50,
     "do_min": 4,
-    "do_max": 8
+    "do_max": 8,
+    "alarm_active": false
   },
   "request_fields": {
     "command-submit": ["session_token", "command_id", "boot_id", "connection_id", "field", "value", "expected"],
@@ -34,10 +39,8 @@
     "device-command-poll": ["device_token", "boot_id", "connection_id", "timestamp_ms", "poll_seq", "state"],
     "device-command-ack": ["device_token", "boot_id", "connection_id", "command_id", "status", "executed_at_ms", "timestamp_ms", "state"]
   },
-  "response_fields": {
-    "device-command-poll": ["ok", "server_time_ms", "poll_seq", "command"],
-    "device-command-ack": ["ok", "command_id", "status"],
-    "delivery": ["command_id", "boot_id", "connection_id", "field", "value", "expected", "execute_before_ms", "ack_deadline_ms"]
-  },
+  "rejected_ack_required_fields": ["reason"],
+  "rejected_ack_reasons": ["ALARM_ACTIVE", "MODE_REQUIRED", "SYSTEM_STOPPED", "INVALID_STATE", "INVALID_VALUE", "EEPROM_FAILURE", "STATE_CONFLICT", "READBACK_MISMATCH", "STOP_PRIORITY"],
+  "applied_status_readback_fields": ["field", "value", "boot_id", "connection_id", "state_at_ms", "executed_at_ms"],
   "statuses": ["queued", "dispatched", "applied", "rejected", "cancelled", "expired", "timed_out"]
 }

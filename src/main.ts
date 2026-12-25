@@ -2,7 +2,8 @@ import "./style.css";
 import { loadConfig, type Config } from "./config.ts";
 import { addLivePoint, clearChart, drawChart, el, onRangeChange, range, render, setHistory } from "./dashboard-view.ts";
 import { HistoryApi, sessionError, type CommandResult, type HistoryAlarm, type Session } from "./history-api.ts";
-import { DeviceState, pollIntervalMs, type ControlField } from "./protocol.ts";
+import { submitAfterBusy } from "./busy-retry.ts";
+import { DeviceState, controlRejection, epoch, isObject, pollIntervalMs, sameControlValue, type ControlField } from "./protocol.ts";
 
 type DashboardSession = {
   api: HistoryApi;
@@ -18,7 +19,7 @@ type DashboardSession = {
   nextPoll: number;
   refreshAfter: number;
   alarms: HistoryAlarm[];
-  commandPending?: boolean;
+  commandPending?: { field: ControlField; value: boolean | number; cancel: AbortController };
   commandRefreshRequired?: boolean;
   commandMessage?: string;
 };
@@ -27,7 +28,7 @@ const passwordInput = el<HTMLInputElement>("website-password");
 const visibility = el<HTMLButtonElement>("access-visibility");
 const submit = el<HTMLButtonElement>("access-submit");
 const details = el<HTMLDetailsElement>("alarms");
-const controlInputs = ["system", "mode", "manual", "hz", "slider-min", "slider-max"]
+const controlInputs = ["system", "mode", "manual", "hz", "slider-min", "slider-max", "limit-min", "limit-max"]
   .map((id) => el<HTMLButtonElement | HTMLInputElement>(id));
 const time = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Bangkok", dateStyle: "medium", timeStyle: "medium",
@@ -52,20 +53,28 @@ function updateDashboard() {
   const session = active;
   if (!session) return;
   const view = session.device.view(performance.now());
-  const enabled = !!session.device.controls(performance.now()) && !session.commandPending &&
+  renderControlStatus(session, view.status);
+  // A press remains actionable when the device is offline or a command is already in flight.
+  for (const control of controlInputs) control.disabled = false;
+  render(session.device.display(view.reading));
+  el("clock").textContent = time.format(Date.now()) + " ICT";
+}
+
+function renderControlStatus(session: DashboardSession, connection: ReturnType<DeviceState["view"]>["status"]) {
+  const enabled = !session.readFailed && !!session.device.controls(performance.now()) && !session.commandPending &&
     !session.commandRefreshRequired && !document.hidden;
-  for (const control of controlInputs) control.disabled = !enabled;
   const status = el("status");
-  status.dataset.state = view.status;
+  status.dataset.state = connection;
+  status.dataset.pending = session.commandPending ? session.commandPending.field : "";
   status.textContent = {
-    checking: "Waiting for ESP32 telemetry",
+    checking: session.readFailed ? "Offline • HTTPS connection unavailable" : "Waiting for ESP32 telemetry",
     offline: session.readFailed ? "Offline • HTTPS connection unavailable" : "Offline • ESP32 has stopped reporting",
     stale: "Stale data • Waiting for fresh ESP32 telemetry",
     live: "Live • ESP32 telemetry",
-  }[view.status] + (enabled ? "" : " • Controls disabled") +
+  }[connection] + (session.readFailed && (connection === "live" || connection === "stale")
+    ? " • Retrying HTTPS" : "") +
+    (enabled ? "" : " • Control link unavailable or busy") +
     (session.commandMessage ? " • " + session.commandMessage : "");
-  render(session.device.display(view.reading));
-  el("clock").textContent = time.format(Date.now()) + " ICT";
 }
 
 function renderAlarms() {
@@ -120,67 +129,165 @@ function logout(message = "", leaving = false) {
 }
 
 const rejectedCommands: Record<string, string> = {
+  BUSY: "Google server is busy. Command was not confirmed; review the current state",
   DEVICE_OFFLINE: "Command blocked: ESP32 control link unavailable",
   CONTROL_DISABLED: "Command blocked: server control disabled",
   COMMAND_BUSY: "Another command is pending",
   COMMAND_LIMIT: "Command limit reached",
+  QUOTA_EXHAUSTED: "Google service quota exhausted. ESP32 control is temporarily unavailable",
+  STOP_PRIORITY: "Command cancelled by a newer STOP",
   BAD_COMMAND: "Command rejected: invalid setting",
   BAD_COMMAND_ID: "Command rejected: request expired",
   COMMAND_CONFLICT: "Command conflict",
   STATE_CHANGED: "Setting changed at ESP32. Review the current state",
+  STATE_CONFLICT: "Command rejected: the setting changed before ESP32 could apply it",
+  ALARM_ACTIVE: "Command blocked: a safety alarm is active",
+  MODE_REQUIRED: "Command blocked: VFD Manual requires MANUAL mode",
+  SYSTEM_STOPPED: "Command blocked: the system is OFF",
+  INVALID_STATE: "Command rejected: the current ESP32 state does not allow this change",
+  INVALID_VALUE: "Invalid value: enter a number from 0 to 20 mg/L for a DO limit",
+  THRESHOLD_CHANGED: "DO Min must be lower than DO Max",
+  EEPROM_FAILURE: "Command rejected: ESP32 could not save the setting to EEPROM",
+  READBACK_MISMATCH: "Command could not be confirmed from ESP32 state readback",
 };
 const commandMessages: Partial<Record<CommandResult["status"], string>> = {
   applied: "Command confirmed by ESP32",
   rejected: "Command rejected by ESP32 or its current settings",
   cancelled: "Command cancelled: control link or session changed",
   expired: "Command expired before delivery",
-  timed_out: "No acknowledgement from ESP32",
+  timed_out: "Command expired without a confirmed ESP32 result",
 };
 
 async function sendCommand(field: ControlField, select: (current: boolean | number) => boolean | number) {
+  const pressed = performance.now();
+  const pressedAtUtc = Date.now();
   const session = active;
-  if (!session || session.commandPending || session.commandRefreshRequired || document.hidden) return;
-  const link = session.device.controls(performance.now());
-  if (!link) return;
-  const value = select(link.state[field]);
-  if (value === link.state[field]) return;
-  if ((field === "do_min" && Number(value) >= link.state.do_max) ||
-      (field === "do_max" && Number(value) <= link.state.do_min)) {
-    session.commandMessage = "DO Min must be lower than DO Max";
-    updateDashboard();
-    return;
+  if (!session) return;
+  if (Date.now() >= session.credentials.expiresAt) { logout("Session expired. Sign in again."); return; }
+  const tell = (message: string) => { session.commandMessage = message; updateDashboard(); };
+  if (session.readFailed || document.hidden) { tell("ESP32 control link unavailable. Command was not sent"); return; }
+  let link = session.device.controls(pressed);
+  const shown = session.device.display(session.device.view(pressed).reading);
+  if (!shown) { tell("ESP32 is not ready. Command was not sent"); return; }
+  const previous = session.commandPending;
+  const startPending = previous?.field === "system_enabled" && previous.value === true;
+  const expected = link?.state[field] ?? shown[field];
+  const value = field === "system_enabled" && startPending ? false : select(expected);
+  const stop = field === "system_enabled" && value === false;
+  if (previous?.field === "system_enabled" && previous.value === false ||
+      !stop && (previous || session.commandRefreshRequired)) { tell("Another command is pending or refreshing its state"); return; }
+  if (link) {
+    const blocked = !stop && session.device.settingConflict(field, link) ? "STATE_CONFLICT" : controlRejection(field, value, link.state);
+    if (blocked) { tell(rejectedCommands[blocked]); return; }
+    if (!stop && sameControlValue(value, expected)) { tell("ESP32 already reports this setting"); return; }
   }
-  const id = `${Math.floor(link.serverTime)}-${crypto.randomUUID().replaceAll("-", "")}`;
+  previous?.cancel.abort();
+  const pendingCommand = { field, value, cancel: new AbortController() };
+  session.commandPending = pendingCommand;
+  session.historyRequest?.abort();
+  session.alarmRequest?.abort();
+  session.commandMessage = stop ? "STOP pending • Waiting for ESP32 acknowledgement" : "Pending • Waiting for ESP32 acknowledgement";
+  renderControlStatus(session, session.device.view(pressed).status);
+  requestAnimationFrame(() => requestAnimationFrame(() => console.info("Bench UI pending", {
+    field, paint_ms: Math.round(performance.now() - pressed),
+  })));
   const timeout = AbortSignal.timeout(42_000);
-  const signal = AbortSignal.any([session.lifetime.signal, timeout]);
-  session.commandPending = true;
-  session.commandRefreshRequired = true;
-  session.commandMessage = "Waiting for ESP32 acknowledgement";
-  updateDashboard();
+  const signal = AbortSignal.any([session.lifetime.signal, pendingCommand.cancel.signal, timeout]);
   try {
+    if (!link) {
+      // A slower idle refresh saves quota. Refresh an aged link only for this click.
+      // Abort the click if the target setting or device changed while refreshing.
+      const started = performance.now();
+      const latest = await session.api.latest(session.credentials.token, session.deviceId, signal);
+      if (signal.aborted || session.commandPending !== pendingCommand) return;
+      session.device.accept(latest, performance.now(), performance.now() - started);
+      link = session.device.controls(performance.now());
+      if (!link || link.boot_id !== shown.boot_id) { tell("ESP32 is not ready. Command was not sent"); return; }
+      if (!stop && (!sameControlValue(link.state[field], expected) || session.device.settingConflict(field, link))) {
+        tell(rejectedCommands.STATE_CONFLICT); return;
+      }
+      const blocked = controlRejection(field, value, link.state);
+      if (blocked) { tell(rejectedCommands[blocked]); return; }
+      if (!stop && sameControlValue(value, expected)) { tell("ESP32 already reports this setting"); return; }
+    }
+    const id = `${Math.floor(link.serverTime)}-${crypto.randomUUID().replaceAll("-", "")}`;
+    session.commandRefreshRequired = true;
+    const originalLink = link;
+    const submitStarted = performance.now();
+    const originalDeadline = Math.min(link.valid_until_ms, link.serverTime + 25_000) - 1500;
     let outcome: CommandResult | null = null;
     try {
-      outcome = await session.api.submitCommand(session.credentials.token, session.deviceId, id, link, field, value, signal);
+      outcome = await submitAfterBusy(
+        () => session.api.submitCommand(session.credentials.token, session.deviceId, id, originalLink, field, value, signal),
+        signal,
+        () => {
+          if (active !== session || session.commandPending !== pendingCommand || session.readFailed ||
+              document.hidden || Date.now() >= session.credentials.expiresAt ||
+              originalLink.serverTime + performance.now() - submitStarted >= originalDeadline) return false;
+          const current = session.device.controls(performance.now());
+          return !!current && current.boot_id === originalLink.boot_id &&
+            current.connection_id === originalLink.connection_id && current.serverTime < originalDeadline &&
+            (stop || sameControlValue(current.state[field], originalLink.state[field]) &&
+              !session.device.settingConflict(field, current)) &&
+            !controlRejection(field, value, current.state);
+        },
+        () => tell("Google server busy. Retrying the same pending command"),
+      );
+      console.info("Bench command", { command_id: id, field, status: outcome.status, connection_id: link.connection_id });
     } catch (error) {
       // A lost response may mean the server already accepted this ID. Query it without resubmitting.
       if (error instanceof Error && (error.message === sessionError || error.message in rejectedCommands)) throw error;
     }
-    while (!signal.aborted && (!outcome || !commandMessages[outcome.status])) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 2000));
+    // Bound the status-read cost of one command even if Google is slow or unreachable.
+    let statusBusy = 0;
+    for (let attempt = 0; attempt < 24 && !signal.aborted && (!outcome || !commandMessages[outcome.status]); attempt++) {
+      const interval = outcome?.status === "dispatched" ? 500 : 1000;
+      const delay = statusBusy ? Math.min(3000, interval + 250 * 2 ** statusBusy) : interval;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
       if (signal.aborted) break;
       try {
         outcome = await session.api.commandStatus(session.credentials.token, session.deviceId, id, signal);
+        statusBusy = 0;
+        if (outcome) console.info("Bench command", { command_id: id, field, status: outcome.status });
       } catch (error) {
-        if (error instanceof Error && error.message === sessionError) throw error;
+        if (error instanceof Error && (error.message === sessionError || error.message === "QUOTA_EXHAUSTED")) throw error;
+        if (error instanceof Error && error.message === "BUSY") {
+          statusBusy = Math.min(statusBusy + 1, 4);
+          tell("Google server busy. Waiting for ESP32 confirmation");
+        }
       }
     }
+    if (session.commandPending !== pendingCommand) return;
     session.commandMessage = outcome && commandMessages[outcome.status] || "No acknowledgement from ESP32";
+    if (outcome?.status === "applied") {
+      const state = outcome.readback;
+      const executedAt = isObject(state) ? state.executed_at_ms : undefined;
+      const confirmed = isObject(state) && state.field === field && state.boot_id === link.boot_id &&
+        state.connection_id === link.connection_id && sameControlValue(state.value, value) &&
+        epoch(state.state_at_ms) && epoch(executedAt) && executedAt <= state.state_at_ms &&
+        state.state_at_ms >= link.state_at_ms;
+      session.commandMessage = confirmed ? "Command confirmed by ESP32 state readback" : rejectedCommands.READBACK_MISMATCH;
+      if (confirmed) console.info("Bench command timing", { command_id: id, field,
+        click_to_readback_ms: Math.round(performance.now() - pressed),
+        click_to_controller_estimate_ms: executedAt - pressedAtUtc,
+        submit_to_controller_ms: outcome.createdAt === undefined ? null : executedAt - outcome.createdAt,
+      });
+    }
+    if (outcome?.status === "rejected" && outcome.reason && rejectedCommands[outcome.reason])
+      session.commandMessage = rejectedCommands[outcome.reason];
+    if (outcome?.status === "cancelled" && outcome.reason === "LINK_CHANGED")
+      session.commandMessage = "Command cancelled: ESP32 control link changed";
+    if (outcome?.status === "cancelled" && outcome.reason === "SESSION_REVOKED")
+      session.commandMessage = "Command cancelled: Website session revoked";
+    if (outcome?.status === "cancelled" && outcome.reason === "STOP_PRIORITY")
+      session.commandMessage = rejectedCommands.STOP_PRIORITY;
   } catch (error) {
+    if (session.commandPending !== pendingCommand) return;
     if (sessionInvalid(error, session)) return;
     session.commandMessage = error instanceof Error && rejectedCommands[error.message] || "No acknowledgement from ESP32";
   } finally {
-    session.commandPending = false;
-    if (active === session) {
+    if (active === session && session.commandPending === pendingCommand) {
+      session.commandPending = undefined;
       const pending = session.pending;
       session.pending = undefined;
       pending?.abort();
@@ -236,6 +343,7 @@ async function poll(session: DashboardSession) {
   const afterCommand = session.commandRefreshRequired && !session.commandPending;
   clearTimeout(session.pollTimer);
   const request = new AbortController();
+  const startedAt = performance.now();
   session.pending = request;
   try {
     const latest = await session.api.latest(session.credentials.token, session.deviceId, request.signal);
@@ -243,20 +351,25 @@ async function poll(session: DashboardSession) {
     session.readFailed = false;
     if (afterCommand) session.commandRefreshRequired = false;
     session.nextPoll = pollIntervalMs;
-    if (session.device.accept(latest, performance.now())) {
+    const control = latest.reading ? latest.control : undefined;
+    console.info("Bench latest", control ? { boot_id: control.boot_id, connection_id: control.connection_id,
+      poll_seq: control.poll_seq, seen_at_ms: control.seen_at_ms, server_time_ms: latest.serverTime } :
+      { control: "absent", server_time_ms: latest.serverTime });
+    const receivedAt = performance.now();
+    if (session.device.accept(latest, receivedAt, receivedAt - startedAt)) {
       const reading = session.device.view(performance.now()).reading;
       if (reading) addLivePoint(reading);
     }
-    if (performance.now() >= session.refreshAfter) {
-      session.refreshAfter = performance.now() + 60_000;
+    if (!session.commandPending && performance.now() >= session.refreshAfter) {
+      session.refreshAfter = performance.now() + 120_000;
       void loadHistory();
       void loadAlarms();
     }
   } catch (error) {
     if (active !== session || request.signal.aborted || sessionInvalid(error, session)) return;
+    session.nextPoll = error instanceof Error && error.message === "QUOTA_EXHAUSTED" ? 60_000 :
+      session.readFailed ? Math.min(session.nextPoll * 2, pollIntervalMs) : 2_000;
     session.readFailed = true;
-    session.device.disconnected();
-    session.nextPoll = Math.min(session.nextPoll * 2, 120_000);
   } finally {
     if (session.pending === request) session.pending = undefined;
     if (active === session && !request.signal.aborted && !document.hidden) {
@@ -329,6 +442,14 @@ el("hz").onclick = () => { void sendCommand("freq_select", (v) => v === 50 ? 60 
 for (const limit of ["min", "max"] as const) {
   const slider = el<HTMLInputElement>(`slider-${limit}`);
   slider.onchange = () => { void sendCommand(`do_${limit}`, () => slider.valueAsNumber); };
+  const input = el<HTMLInputElement>(`limit-${limit}`);
+  input.onchange = () => {
+    const text = input.value.trim();
+    void sendCommand(`do_${limit}`, () => /^\d+(?:\.\d+)?$/.test(text) ? Number(text) : NaN);
+  };
+  input.onkeydown = (event) => {
+    if (event.key === "Enter") { event.preventDefault(); input.blur(); }
+  };
 }
 el("dashboard-logout").onclick = () => { logout(); };
 onRangeChange(() => { void loadHistory(); });
@@ -378,7 +499,8 @@ setInterval(() => {
 render(null);
 drawChart();
 void loadConfig().then(async (settings) => {
-  await new HistoryApi(settings.appsScriptUrl).verifyTransport();
+  await new HistoryApi(settings.appsScriptUrl).verifyTransport(() => loginMessage("HTTPS is temporarily unavailable. Retrying connection."));
   config = settings;
+  loginMessage();
   submit.disabled = false;
-}).catch(() => { loginMessage("The website configuration is unavailable."); });
+}).catch(() => { loginMessage("The website configuration is unavailable. Refresh to retry."); });

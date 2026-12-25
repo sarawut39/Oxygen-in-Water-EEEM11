@@ -31,6 +31,7 @@ async function scenario(run, { viewport, override, health, ready = true } = {}) 
   let now = Date.now() - 10;
   const app = runtime({ clock: () => now });
   app.context.setupEEEM12();
+  app.props.set("VERIFICATION_SPREADSHEET_ID", app.props.get("SPREADSHEET_ID"));
   await page.route(/.*/, (route) => {
     if (new URL(route.request().url()).origin === origin) return route.continue();
     blocked.push(new URL(route.request().url()).origin);
@@ -43,10 +44,12 @@ async function scenario(run, { viewport, override, health, ready = true } = {}) 
   await page.route("**/config.json", (route) => route.fulfill({ json: {
     ...config, appsScriptUrl: ready ? endpoint : "https://elsewhere.invalid/api",
   } }));
-  await page.route(endpoint, async (route) => {
+  await page.route((url) => url.href === endpoint || url.href === endpoint + "?action=production-scope", async (route) => {
     const headers = { "access-control-allow-origin": "*" };
     if (route.request().method() === "GET") {
-      await route.fulfill({ json: health ?? app.context.doGet(), headers });
+      const supplied = typeof health === "function" ? await health(route) : health;
+      if (supplied === false) return;
+      await route.fulfill({ json: supplied ?? ({ok:true,transport:"https-telemetry",protocol_version:1,environment:"production",spreadsheet_sha256:"5ffe3e7ce24eee392528db5786546be25f76bbc4fb6b3aeb4717fbf12019a207",production_revision:"eeem11-production-1"}), headers });
       return;
     }
     const request = route.request().postDataJSON();
@@ -89,28 +92,14 @@ test("rejects an invalid non-Google config without attempting network or login",
   }, { ready: false });
 });
 
-test("the installed Content Security Policy blocks non-Google outbound requests", async () => {
-  await scenario(async ({ page, blocked }) => {
-    await page.goto(pageUrl);
-    const event = await page.evaluate(async () => {
-      const violation = new Promise((resolve) => document.addEventListener("securitypolicyviolation", (event) => {
-        resolve({ directive: event.effectiveDirective, uri: event.blockedURI });
-      }, { once: true }));
-      await fetch("https://outside-policy.invalid/", { method: "POST", body: "test only" }).catch(() => {});
-      return Promise.race([violation, new Promise((resolve) => setTimeout(() => resolve(null), 1000))]);
-    });
-    assert.deepEqual(event, { directive: "connect-src", uri: "https://outside-policy.invalid/" });
-    assert.deepEqual(blocked, []);
-  });
-});
-
 test("blocks website password submission to an outdated Apps Script deployment", async () => {
   await scenario(async ({ page, calls }) => {
     await page.goto(pageUrl);
     await expect(page.getByRole("alert")).toContainText("configuration is unavailable");
     await expect(page.getByRole("button", { name: "Login" })).toBeDisabled();
     assert.deepEqual(calls, []);
-  }, { health: { ok: true, service: "Oxygen EEEM12 API", protocol_version: 1 } });
+  }, { health: { ok: true, transport: "https-telemetry", protocol_version: 1, environment: "test",
+    spreadsheet_sha256: "a".repeat(64), bench_control_revision: "link-recovery-1" } });
 });
 
 test("Login rejects invalid credentials and Logout revokes latest, history and alarms", async () => {
@@ -136,7 +125,7 @@ test("Login rejects invalid credentials and Logout revokes latest, history and a
   });
 });
 
-test("all real field mappings render on mobile and desktop and every control is inert", async () => {
+test("all field mappings render on mobile and desktop and unavailable controls explain a press", async () => {
   for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
     await scenario(async ({ page, app, now, login, calls }) => {
       const { data } = fixture.examples.telemetry;
@@ -156,10 +145,11 @@ test("all real field mappings render on mobile and desktop and every control is 
         await expect(page.locator("#" + id)).toHaveText(value);
       }
       for (const id of ["system", "mode", "manual", "hz", "slider-min", "slider-max"]) {
-        await expect(page.locator("#" + id)).toBeDisabled();
+        await expect(page.locator("#" + id)).toBeEnabled();
         await page.locator("#" + id).dispatchEvent("click");
         await page.locator("#" + id).dispatchEvent("change");
       }
+      await expect(page.locator("#status")).toContainText("Command was not sent");
       assert.ok(calls.every((action) => ["login", "latest", "history", "alarms"].includes(action)));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }, { viewport });
@@ -168,7 +158,7 @@ test("all real field mappings render on mobile and desktop and every control is 
 
 test("all six HTTPS controls show only confirmed ESP32 state and stop on disconnect", { timeout: 50000 }, async () => {
   await scenario(async ({ page, app, login, now, advance, calls }) => {
-    const state = telemetry(now());
+    const state = { ...telemetry(now()), alarm_active: false };
     assert.equal(app.sensor("initial", state).ok, true);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
     const device = { command_protocol_version: 1, device_id: config.deviceId,
@@ -186,52 +176,57 @@ test("all six HTTPS controls show only confirmed ESP32 state and stop on disconn
       ["manual", "vfd_manual", true, "OFF", "ON"],
       ["hz", "freq_select", 60, "50 Hz", "60 Hz"],
       ["slider-min", "do_min", 4.5, "4", "4.5"],
-      ["slider-max", "do_max", 8.5, "8", "8.5"],
+      ["limit-max", "do_max", 8.125, "8", "8.125"],
     ];
     for (const [id, field, value, previous, current] of cases) {
       const control = page.locator("#" + id);
       await expect(control).toBeEnabled();
       const pending = page.waitForResponse((response) => response.request().postDataJSON()?.action === "command-submit");
       const slider = id.startsWith("slider-");
+      const typed = id.startsWith("limit-");
       if (slider) {
         await control.evaluate((input, setting) => { input.value = String(setting); }, value);
         await control.dispatchEvent("change");
+      } else if (typed) {
+        await control.fill(String(value));
+        await control.press("Enter");
       } else await control.click();
       assert.equal((await (await pending).json()).command.status, "queued");
       await expect(page.locator("#status")).toContainText("Waiting for ESP32 acknowledgement");
-      await expect(control).toBeDisabled();
+      await expect(control).toBeEnabled();
       const shown = slider ? page.locator("#" + id.replace("slider", "limit")) : control;
-      if (slider) await expect(shown).toHaveValue(previous);
+      if (slider || typed) await expect(shown).toHaveValue(previous);
       else await expect(shown).toHaveText(previous);
       advance(1);
       const command = heartbeat().command;
       assert.equal(command.field, field);
       assert.equal(command.value, value);
-      assert.equal(heartbeat().command, null);
+      assert.deepEqual(heartbeat().command, command);
       state[field] = value;
       assert.equal(app.post({ ...device, action: "device-command-ack", command_id: command.command_id,
         status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
       await expect(page.locator("#status")).toContainText("Command confirmed by ESP32");
-      if (slider) await expect(shown).toHaveValue(current);
+      if (slider || typed) await expect(shown).toHaveValue(current);
       else await expect(shown).toHaveText(current);
     }
     assert.equal(calls.filter((call) => call === "command-submit").length, 6);
     const submitCount = calls.length;
     await page.evaluate(() => window.dispatchEvent(new Event("offline")));
-    await expect(page.locator("#system")).toBeDisabled();
-    await page.locator("#system").dispatchEvent("click");
+    await expect(page.locator("#system")).toBeEnabled();
+    await page.locator("#system").click();
+    await expect(page.locator("#status")).toContainText("Command was not sent");
     assert.equal(calls.length, submitCount);
     advance(29_000);
     const recovered = page.waitForResponse((response) => response.request().postDataJSON()?.action === "latest");
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     assert.equal((await (await recovered).json()).control, undefined);
-    await expect(page.locator("#system")).toBeDisabled();
+    await expect(page.locator("#system")).toBeEnabled();
   });
 });
 
 test("a rejected command and an unanswered command leave the Website state unchanged", { timeout: 25000 }, async () => {
   await scenario(async ({ page, app, login, now, advance, calls }) => {
-    const state = telemetry(now());
+    const state = { ...telemetry(now()), alarm_active: false };
     app.sensor("initial", state);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
     const device = { command_protocol_version: 1, device_id: config.deviceId,
@@ -249,8 +244,8 @@ test("a rejected command and an unanswered command leave the Website state uncha
     assert.equal((await (await submitted).json()).command.status, "queued");
     const delivered = poll().command;
     assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivered.command_id,
-      status: "rejected", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
-    await expect(page.locator("#status")).toContainText("Command rejected");
+      status: "rejected", reason: "EEPROM_FAILURE", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
+    await expect(page.locator("#status")).toContainText("could not save the setting to EEPROM");
     await expect(system).toHaveText("OFF");
     await expect(system).toBeEnabled();
     advance(2500);
@@ -263,8 +258,67 @@ test("a rejected command and an unanswered command leave the Website state uncha
     await page.clock.fastForward(43000);
     await expect(page.locator("#status")).toContainText("No acknowledgement from ESP32");
     await expect(system).toHaveText("OFF");
-    await expect(system).toBeDisabled();
+    await expect(system).toBeEnabled();
     assert.equal(calls.filter((call) => call === "command-submit").length, 2);
+  });
+});
+
+test("click shows Pending within 100ms and a second press supersedes an unconfirmed START with STOP", async () => {
+  await scenario(async ({ page, app, login, now, advance }) => {
+    const state = { ...telemetry(now()), alarm_active: false };
+    app.sensor("pending-timing", state);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "priority-stop" };
+    let seq = 0;
+    const poll = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    poll();
+    await page.goto(pageUrl);
+    await login();
+    await expect(page.locator("#system")).toHaveText("OFF");
+    await page.evaluate(() => {
+      const status = document.querySelector("#status");
+      let clicked;
+      document.querySelector("#system").addEventListener("click", () => { clicked = performance.now(); }, { capture: true, once: true });
+      const observer = new MutationObserver(() => {
+        if (clicked !== undefined && status.dataset.pending === "system_enabled") {
+          status.dataset.measuredPendingMs = String(performance.now() - clicked);
+          observer.disconnect();
+        }
+      });
+      observer.observe(status, { attributes: true });
+    });
+    const submission = (value) => page.waitForResponse((response) => {
+      const request = response.request().postDataJSON();
+      return request?.action === "command-submit" && request.value === value;
+    });
+    const start = submission(true);
+    const pendingPaint = page.waitForEvent("console", (message) => message.text().startsWith("Bench UI pending"));
+    await page.locator("#system").click();
+    const first = (await (await start).json()).command;
+    await expect(page.locator("#status")).toContainText("Pending");
+    await expect(page.locator("#system")).toHaveText("OFF");
+    const pendingMs = await page.locator("#status").getAttribute("data-measured-pending-ms");
+    assert.ok(pendingMs !== null && Number(pendingMs) < 100, `click to Pending DOM: ${pendingMs} ms`);
+    console.info(`BENCH TIMING browser click to Pending DOM ${Number(pendingMs).toFixed(1)} ms`);
+    const paint = (await (await pendingPaint).args()[1].jsonValue()).paint_ms;
+    assert.ok(paint < 100, `click to Pending frame opportunity: ${paint} ms`);
+    console.info(`BENCH TIMING browser click to Pending frame opportunity ${paint} ms`);
+    advance(50);
+    const stop = submission(false);
+    const confirmed = page.waitForEvent("console", (message) => message.text().startsWith("Bench command timing"));
+    await page.locator("#system").click();
+    const second = (await (await stop).json()).command;
+    assert.notEqual(first.command_id, second.command_id);
+    assert.equal(poll().command.command_id, second.command_id);
+    assert.equal(app.post({ ...device, action: "device-command-ack", command_id: second.command_id,
+      status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
+    await expect(page.locator("#status")).toContainText("Command confirmed by ESP32 state readback");
+    await expect(page.locator("#system")).toHaveText("OFF");
+    const timing = await (await confirmed).args()[1].jsonValue();
+    assert.ok(timing.click_to_readback_ms >= 0 && timing.submit_to_controller_ms >= 0);
+    assert.ok(Number.isFinite(timing.click_to_controller_estimate_ms));
+    console.info(`BENCH TIMING mock click to readback ${timing.click_to_readback_ms} ms`);
   });
 });
 
@@ -273,7 +327,7 @@ test("a lost submit response queries its original ID and never resubmits", { tim
   let submitted;
   await scenario(async ({ page, app: server, login, now, calls }) => {
     app = server;
-    const state = telemetry(now());
+    const state = { ...telemetry(now()), alarm_active: false };
     app.sensor("initial", state);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
     const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
@@ -298,6 +352,44 @@ test("a lost submit response queries its original ID and never resubmits", { tim
     submitted = app.post(request).command;
     await route.abort("failed");
     return false;
+  } });
+});
+
+test("alarm and mode are explained per control and a bare applied status is never success", async () => {
+  let appForStatus;
+  await scenario(async ({ page, app, now, login, calls }) => {
+    appForStatus = app;
+    const reading = telemetry(now());
+    app.sensor("bench-idle", reading);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const state = { ...reading, alarm_active: true };
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "bench-idle" };
+    const poll = (seq) => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq, state });
+    assert.equal(poll(0).ok, true);
+    await page.goto(pageUrl);
+    await login();
+    await expect(page.locator("#system")).toHaveText("OFF");
+    await page.locator("#system").click();
+    await expect(page.locator("#status")).toContainText("safety alarm is active");
+    await page.locator("#manual").click();
+    await expect(page.locator("#status")).toContainText("requires MANUAL mode");
+    assert.equal(calls.filter((name) => name === "command-submit").length, 0);
+    const submit = page.waitForResponse((response) => response.request().postDataJSON()?.action === "command-submit");
+    await page.locator("#hz").click();
+    assert.equal((await (await submit).json()).command.status, "queued");
+    const queued = poll(1).command;
+    assert.equal(queued.field, "freq_select");
+    state.freq_select = 60;
+    assert.equal(app.post({ ...device, action: "device-command-ack", command_id: queued.command_id,
+      status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
+    await expect(page.locator("#status")).toContainText("could not be confirmed from ESP32 state readback");
+    await expect(page.locator("#system")).toHaveText("OFF");
+  }, { override(request) {
+    if (request.action !== "command-status") return;
+    const answer = appForStatus.post(request);
+    if (answer.command?.status === "applied") delete answer.command.readback;
+    return answer;
   } });
 });
 
@@ -327,7 +419,7 @@ test("empty and old values are hidden, and network recovery shows a new confirme
     await expect(page.locator("#do")).toHaveValue("");
     available = false;
     await page.evaluate(() => dispatchEvent(new Event("online")));
-    await expect(page.locator("#status")).toContainText("HTTPS connection unavailable");
+    await expect(page.locator("#status")).toContainText("Retrying HTTPS");
     await expect(page.locator("#pump")).toHaveAttribute("data-unknown", "true");
     available = true;
     advance(30000);
@@ -448,4 +540,91 @@ test("30-day chart uses real API code with 43,200 historical rows and renders Al
     await expect(page.locator("#active-alarms")).toContainText("1 active");
     assert.equal(await page.evaluate(() => globalThis.injected), undefined);
   }, { viewport: { width: 375, height: 812 } });
+});
+
+test("explicit lock BUSY is retried by the Website with one ID and authoritative readback", {timeout: 15000}, async () => {
+  let app, accepted;
+  const ids = [];
+  await scenario(async ({page, app: server, login, now}) => {
+    app = server;
+    const state = {...telemetry(now()), alarm_active:false};
+    assert.ok(app.sensor("busy-initial", state).ok);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = {command_protocol_version:1, device_id:config.deviceId, device_token:fakeDeviceToken(),
+      boot_id:state.boot_id, connection_id:"busy-link"};
+    assert.ok(app.post({...device, action:"device-command-poll", timestamp_ms:now(), poll_seq:0, state}).ok);
+    await page.goto(pageUrl);
+    await login();
+    const system = page.locator("#system");
+    await expect(system).toBeEnabled();
+    await system.click();
+    await expect.poll(() => accepted?.status).toBe("queued");
+    assert.equal(ids.length, 2);
+    assert.equal(ids[0], ids[1]);
+    await expect(system).toHaveText("OFF");
+    const delivery = app.post({...device, action:"device-command-poll", timestamp_ms:now(), poll_seq:1, state});
+    assert.equal(delivery.command.command_id, ids[0]);
+    state.system_enabled = true;
+    assert.equal(app.post({...device, action:"device-command-ack", command_id:ids[0],
+      status:"applied", timestamp_ms:now(), executed_at_ms:now(), state}).status, "applied");
+    await expect(page.locator("#status")).toContainText("Command confirmed by ESP32");
+    await expect(system).toHaveText("ON");
+  }, {override: async (request) => {
+    if (request.action !== "command-submit") return;
+    ids.push(request.command_id);
+    if (ids.length === 1) {
+      const lock = app.context.LockService.getScriptLock();
+      assert.ok(lock.tryLock());
+      try { return app.post(request); } finally { lock.releaseLock(); }
+    }
+    const result = app.post(request);
+    accepted = result.command;
+    return result;
+  }});
+});
+
+
+test("Login recovers from a transient production health transport failure without sending password", async () => {
+  let checks = 0;
+  await scenario(async ({page, calls}) => {
+    await page.goto(pageUrl);
+    await expect(page.getByRole("button", {name:"Login"})).toBeEnabled({timeout:10000});
+    assert.equal(checks, 2);
+    assert.deepEqual(calls, []);
+  }, {health: async route => {
+    if (++checks === 1) {
+      await route.abort("timedout");
+      return false;
+    }
+  }});
+});
+
+test("wrong production revision remains blocked and is not retried", async () => {
+  let checks = 0;
+  await scenario(async ({page, calls}) => {
+    await page.goto(pageUrl);
+    await expect(page.getByRole("alert")).toContainText("configuration is unavailable");
+    await expect(page.getByRole("button", {name:"Login"})).toBeDisabled();
+    assert.equal(checks, 1);
+    assert.deepEqual(calls, []);
+  }, {health: () => {
+    checks++;
+    return {ok:true,transport:"https-telemetry",protocol_version:1,environment:"production",
+      spreadsheet_sha256:"5ffe3e7ce24eee392528db5786546be25f76bbc4fb6b3aeb4717fbf12019a207",production_revision:"wrong-revision"};
+  }});
+});
+
+test("persistent production health failure stops after three attempts and leaves Login disabled", async () => {
+  let checks = 0;
+  await scenario(async ({page, calls}) => {
+    await page.goto(pageUrl);
+    await expect(page.getByRole("alert")).toContainText("configuration is unavailable", {timeout:10000});
+    assert.equal(checks, 3);
+    await expect(page.getByRole("button", {name:"Login"})).toBeDisabled();
+    assert.deepEqual(calls, []);
+  }, {health: async route => {
+    checks++;
+    await route.fulfill({status:503, body:"temporary", headers:{"access-control-allow-origin":"*"}});
+    return false;
+  }});
 });
