@@ -22,8 +22,8 @@ after(async () => {
   try { await browser?.close(); } finally { await server?.close(); }
 });
 
-async function scenario(run, { viewport, override, health, ready = true } = {}) {
-  const context = await browser.newContext({ viewport, serviceWorkers: "block" });
+async function scenario(run, { viewport, override, health, ready = true, touch = false } = {}) {
+  const context = await browser.newContext({ viewport, serviceWorkers: "block", hasTouch: touch, isMobile: touch });
   const page = await context.newPage();
   const calls = [];
   const blocked = [];
@@ -221,6 +221,150 @@ test("all six HTTPS controls show only confirmed ESP32 state and stop on disconn
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     assert.equal((await (await recovered).json()).control, undefined);
     await expect(page.locator("#system")).toBeEnabled();
+  });
+});
+
+async function sliderPoint(slider, value) {
+  const box = await slider.boundingBox();
+  assert.ok(box);
+  return { x: box.x + 15.5 + (box.width - 31) * value / 20, y: box.y + box.height / 2 };
+}
+
+async function assertSliderPreview(page, limit) {
+  const slider = page.locator(`#slider-${limit}`);
+  const tooltip = page.locator(`#tooltip-${limit}`);
+  const value = Number(await slider.inputValue());
+  await expect(tooltip).toBeVisible();
+  await expect(tooltip).toHaveText(value.toFixed(1));
+  const position = await sliderPoint(slider, value);
+  const box = await tooltip.boundingBox();
+  assert.ok(Math.abs(box.x + box.width / 2 - position.x) < 2, "tooltip follows thumb center");
+  assert.ok(box.y + box.height <= position.y - 15.5, "tooltip is above the thumb");
+  return value;
+}
+
+for (const touch of [false, true]) {
+  test(`DO slider ${touch ? "touch" : "mouse"} preview follows the thumb, submits once and restores confirmed state`, async () => {
+    await scenario(async ({ page, app, login, now, advance, calls }) => {
+      const state = { ...telemetry(now()), alarm_active: false };
+      assert.equal(app.sensor("slider-preview", state).ok, true);
+      app.props.set("COMMAND_CONTROL_ENABLED", "true");
+      const device = { command_protocol_version: 1, device_id: config.deviceId,
+        device_token: fakeDeviceToken(), boot_id: state.boot_id, connection_id: "slider-preview-link" };
+      let seq = 0;
+      const poll = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+      assert.equal(poll().ok, true);
+      await page.goto(pageUrl);
+      await login();
+      const cdp = touch ? await page.context().newCDPSession(page) : undefined;
+      const move = async (point, start = false) => {
+        if (cdp) await cdp.send("Input.dispatchTouchEvent", { type: start ? "touchStart" : "touchMove", touchPoints: [point] });
+        else {
+          await page.mouse.move(point.x, point.y);
+          if (start) await page.mouse.down();
+        }
+      };
+      const end = async (cancel = false) => {
+        if (cdp) await cdp.send("Input.dispatchTouchEvent", { type: cancel ? "touchCancel" : "touchEnd", touchPoints: [] });
+        else {
+          if (cancel) await page.keyboard.press("Escape");
+          await page.mouse.up();
+        }
+      };
+      const submits = () => calls.filter((call) => call === "command-submit").length;
+
+      for (const [index, limit] of ["min", "max"].entries()) {
+        const slider = page.locator(`#slider-${limit}`);
+        const tooltip = page.locator(`#tooltip-${limit}`);
+        const readout = page.locator(`#limit-${limit}`);
+        const field = `do_${limit}`;
+        const previous = state[field];
+        await expect(readout).toHaveValue(String(previous));
+        await expect(slider).toHaveValue(String(previous));
+        await slider.scrollIntoViewIfNeeded();
+        await expect(tooltip).toBeHidden();
+        if (!touch) {
+          await slider.hover();
+          await expect(tooltip).toBeHidden();
+        }
+
+        await move(await sliderPoint(slider, previous), true);
+        const firstTarget = touch ? (limit === "min" ? 0 : 14) : previous + 1;
+        const finalTarget = touch ? (limit === "min" ? 6 : 18) : previous + 2;
+        await move(await sliderPoint(slider, firstTarget));
+        const first = await assertSliderPreview(page, limit);
+        await move(await sliderPoint(slider, finalTarget));
+        const selected = await assertSliderPreview(page, limit);
+        assert.ok(selected > first && first !== previous && selected !== previous,
+          `expected distinct preview values, got ${previous}, ${first}, ${selected}`);
+        await expect(readout).toHaveValue(String(previous));
+        await page.waitForTimeout(1100); // A dashboard refresh must not overwrite an active drag.
+        await expect(slider).toHaveValue(String(selected));
+        await assertSliderPreview(page, limit);
+        assert.equal(submits(), index);
+
+        const submitted = page.waitForResponse((response) => response.request().postDataJSON()?.action === "command-submit");
+        await end();
+        await expect(tooltip).toBeHidden();
+        assert.equal((await (await submitted).json()).command.status, "queued");
+        await expect(readout).toHaveValue(String(previous));
+        await expect(slider).toHaveValue(String(previous));
+        advance(1);
+        const command = poll().command;
+        assert.equal(command.field, field);
+        assert.equal(command.value, selected);
+        state[field] = selected;
+        assert.equal(app.post({ ...device, action: "device-command-ack", command_id: command.command_id,
+          status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
+        await expect(page.locator("#status")).toContainText("Command confirmed by ESP32");
+        await expect(readout).toHaveValue(String(selected));
+        await expect(slider).toHaveValue(String(selected));
+        await expect(tooltip).toBeHidden();
+        assert.equal(submits(), index + 1);
+
+        await move(await sliderPoint(slider, selected), true);
+        await move(await sliderPoint(slider, touch ? 0 : selected + 1));
+        await assertSliderPreview(page, limit);
+        await end(true);
+        await expect(tooltip).toBeHidden();
+        await expect(slider).toHaveValue(String(selected));
+        await expect(readout).toHaveValue(String(selected));
+        assert.equal(submits(), index + 1);
+      }
+      if (cdp) await cdp.detach();
+    }, { viewport: touch ? { width: 375, height: 812 } : { width: 1440, height: 900 }, touch });
+  });
+}
+
+test("DO slider cancellation on offline and keyboard changes keep the confirmed value and validation", async () => {
+  await scenario(async ({ page, app, login, now, calls }) => {
+    const state = { ...telemetry(now()), alarm_active: false };
+    app.sensor("slider-safety", state);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    app.post({ action: "device-command-poll", command_protocol_version: 1, device_id: config.deviceId,
+      device_token: fakeDeviceToken(), boot_id: state.boot_id, connection_id: "slider-safety", timestamp_ms: now(), poll_seq: 0, state });
+    await page.goto(pageUrl);
+    await login();
+    const slider = page.locator("#slider-min");
+    const tooltip = page.locator("#tooltip-min");
+    await expect(slider).toHaveValue("4");
+    await slider.press("End");
+    await expect(page.locator("#status")).toContainText("DO Min must be lower than DO Max");
+    await expect(slider).toHaveValue("4");
+    await expect(tooltip).toBeHidden();
+    await slider.scrollIntoViewIfNeeded();
+    const start = await sliderPoint(slider, 4);
+    const target = await sliderPoint(slider, 6);
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(target.x, target.y);
+    await assertSliderPreview(page, "min");
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await expect(tooltip).toBeHidden();
+    await page.mouse.up();
+    await expect(tooltip).toBeHidden();
+    await expect(page.locator("#limit-min")).toHaveValue("");
+    assert.equal(calls.filter((call) => call === "command-submit").length, 0);
   });
 });
 

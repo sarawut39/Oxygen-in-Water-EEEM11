@@ -1,6 +1,6 @@
 import "./style.css";
 import { loadConfig, type Config } from "./config.ts";
-import { addLivePoint, clearChart, drawChart, el, onRangeChange, range, render, setHistory } from "./dashboard-view.ts";
+import { addLivePoint, clearChart, drawChart, el, onLimitSliderChange, onRangeChange, range, render, setHistory } from "./dashboard-view.ts";
 import { HistoryApi, sessionError, type CommandResult, type HistoryAlarm, type Session } from "./history-api.ts";
 import { submitAfterBusy } from "./busy-retry.ts";
 import { DeviceState, controlRejection, epoch, isObject, pollIntervalMs, sameControlValue, type ControlField } from "./protocol.ts";
@@ -440,8 +440,7 @@ el("mode").onclick = () => { void sendCommand("mode_auto", (v) => !v); };
 el("manual").onclick = () => { void sendCommand("vfd_manual", (v) => !v); };
 el("hz").onclick = () => { void sendCommand("freq_select", (v) => v === 50 ? 60 : 50); };
 for (const limit of ["min", "max"] as const) {
-  const slider = el<HTMLInputElement>(`slider-${limit}`);
-  slider.onchange = () => { void sendCommand(`do_${limit}`, () => slider.valueAsNumber); };
+  onLimitSliderChange(limit, (value) => { void sendCommand(`do_${limit}`, () => value); });
   const input = el<HTMLInputElement>(`limit-${limit}`);
   input.onchange = () => {
     const text = input.value.trim();

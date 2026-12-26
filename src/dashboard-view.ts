@@ -21,11 +21,98 @@ for (const [id, name, unit] of fields) {
   card.innerHTML = `<h2><label for="${id}">${name}</label></h2><div class="reading"><input class="editable" id="${id}" type="text" readonly placeholder="--"><span>${unit}</span></div>`;
   el("metrics").append(card);
 }
-for (const id of ["min", "max"] as const) {
+function createLimitSlider(id: "min" | "max") {
   const label = `Set DO ${id === "min" ? "Min" : "Max"}`;
   const block = document.createElement("div");
-  block.innerHTML = `<label for="limit-${id}">${label}</label><div class="limit"><input id="limit-${id}" class="editable" type="text" inputmode="decimal" placeholder="--"><input id="slider-${id}" type="range" aria-label="${label} slider" min="0" max="20" step="0.1" data-unknown="true"></div>`;
+  block.innerHTML = `<label for="limit-${id}">${label}</label><div class="limit"><input id="limit-${id}" class="editable" type="text" inputmode="decimal" placeholder="--"><div class="limit-slider"><input id="slider-${id}" type="range" aria-label="${label} slider" min="0" max="20" step="0.1" data-unknown="true"><span id="tooltip-${id}" class="slider-tooltip" aria-hidden="true" hidden></span></div></div>`;
   el("limits").append(block);
+  const slider = el<HTMLInputElement>(`slider-${id}`);
+  const tooltip = el(`tooltip-${id}`);
+  let confirmed: number | null = null;
+  let gesture: { pointerId: number; initial: number; cancelled: boolean } | undefined;
+  let suppressChange = false;
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  let commit: (value: number) => void = () => {};
+
+  function paint(preview = false) {
+    const value = slider.valueAsNumber;
+    const fraction = (value - Number(slider.min)) / (Number(slider.max) - Number(slider.min));
+    const percent = fraction * 100;
+    slider.style.backgroundImage = confirmed === null ? "none" :
+      `linear-gradient(to right,#0be477 ${percent}%,#dededf ${percent}%)`;
+    tooltip.hidden = !preview || confirmed === null;
+    if (!tooltip.hidden) {
+      tooltip.textContent = value.toFixed(1);
+      // Native range thumbs travel within the track, inset by their radius at either end.
+      tooltip.style.left = `calc(${percent}% + var(--slider-thumb-size) * ${0.5 - fraction})`;
+    }
+  }
+
+  function restore() {
+    if (confirmed !== null) slider.value = String(confirmed);
+    paint();
+  }
+
+  function cancel() {
+    if (!gesture) return;
+    gesture.cancelled = true;
+    restore();
+  }
+
+  function finish(event: PointerEvent, released: boolean) {
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    const selection = slider.valueAsNumber;
+    const changed = released && !gesture.cancelled && selection !== gesture.initial;
+    gesture = undefined;
+    restore();
+    // The native range change can arrive after pointerup. This gesture is handled here once.
+    releaseTimer = setTimeout(() => { suppressChange = false; }, 0);
+    if (changed) commit(selection);
+  }
+
+  slider.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || event.button !== 0 || slider.disabled) return;
+    clearTimeout(releaseTimer);
+    suppressChange = true;
+    gesture = { pointerId: event.pointerId, initial: slider.valueAsNumber, cancelled: false };
+    paint(true);
+  });
+  slider.addEventListener("input", () => {
+    if (gesture && !gesture.cancelled) paint(true);
+    else if (suppressChange) restore();
+  });
+  slider.addEventListener("change", () => {
+    if (suppressChange) {
+      if (!gesture || gesture.cancelled) restore();
+      return;
+    }
+    // Keyboard and other non-pointer changes retain their normal commit behavior.
+    const selection = slider.valueAsNumber;
+    restore();
+    commit(selection);
+  });
+  window.addEventListener("pointerup", (event) => finish(event, true), true);
+  window.addEventListener("pointercancel", (event) => finish(event, false), true);
+  slider.addEventListener("lostpointercapture", (event) => finish(event, false));
+  slider.addEventListener("keydown", (event) => { if (event.key === "Escape") cancel(); });
+  slider.addEventListener("blur", cancel);
+  window.addEventListener("blur", cancel);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) cancel(); });
+
+  return {
+    onChange(handler: (value: number) => void) { commit = handler; },
+    render(value: unknown) {
+      confirmed = finite(value) ? value : null;
+      slider.dataset.unknown = String(confirmed === null);
+      if (confirmed === null || slider.disabled) cancel();
+      if (gesture && !gesture.cancelled) paint(true);
+      else restore();
+    },
+  };
+}
+const limitSliders = { min: createLimitSlider("min"), max: createLimitSlider("max") };
+export function onLimitSliderChange(id: "min" | "max", handler: (value: number) => void) {
+  limitSliders[id].onChange(handler);
 }
 function readout(id: string, x: unknown) {
   el<HTMLInputElement>(id).value = format(x);
@@ -79,12 +166,7 @@ export function render(r: Reading | null) {
     const v = x[`do_${id}`];
     const input = el<HTMLInputElement>(`limit-${id}`);
     if (document.activeElement !== input) input.value = format(v);
-    const slider = el<HTMLInputElement>(`slider-${id}`);
-    slider.dataset.unknown = String(!finite(v));
-    if (finite(v)) {
-      if (document.activeElement !== slider || slider.disabled) slider.value = String(v);
-      slider.style.backgroundImage = `linear-gradient(to right,#0be477 ${Number(slider.value) * 5}%,#dededf ${Number(slider.value) * 5}%)`;
-    } else slider.style.backgroundImage = "none";
+    limitSliders[id].render(v);
   }
 }
 const periodLabels = ["Live", "1H", "12H", "1D", "7D", "30D"];

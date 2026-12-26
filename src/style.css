@@ -287,19 +287,20 @@ form {
   height: 5px;
   border-radius: 10px;
   background-color: #dededf;
+  touch-action: pan-y;
 }
 .control input[type="range"]::-webkit-slider-thumb {
   appearance: none;
-  width: 31px;
-  height: 31px;
+  width: var(--slider-thumb-size);
+  height: var(--slider-thumb-size);
   border-radius: 50%;
   border: 10px solid white;
   background: #0bea78;
   box-shadow: 0 1px 8px #0002;
 }
 .control input[type="range"]::-moz-range-thumb {
-  width: 11px;
-  height: 11px;
+  width: calc(var(--slider-thumb-size) - 20px);
+  height: calc(var(--slider-thumb-size) - 20px);
   border-radius: 50%;
   border: 10px solid white;
   background: #0bea78;
@@ -395,6 +396,26 @@ form {
   grid-template-columns: 3.2rem minmax(0, 1fr);
   align-items: center;
   gap: 8px;
+}
+.limit-slider {
+  --slider-thumb-size: 31px;
+  position: relative;
+  display: grid;
+  min-width: 0;
+}
+.control .limit-slider .slider-tooltip {
+  position: absolute;
+  z-index: 1;
+  bottom: calc(50% + var(--slider-thumb-size) / 2 + 5px);
+  transform: translateX(-50%);
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: #55565c;
+  color: white;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
 }
 .limit input[type="number"],
 .limit input[type="text"] {
