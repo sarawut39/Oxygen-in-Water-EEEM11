@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
-import { preview } from "vite";
+import { createServer } from "vite";
 import { runtime } from "./apps-script-runtime.mjs";
 import { deviceId, fakeDeviceToken, fakeWebsitePassword, telemetry } from "./fixtures.mjs";
 
-const server=await preview({preview:{port:0,host:"127.0.0.1",open:false}});
+const server=await createServer({server:{port:0,host:"127.0.0.1",open:false}});
+await server.listen();
 let browser;
 const endpoint="https://script.google.com/macros/s/full_verification_fixture/exec";
 const origin="http://127.0.0.1:"+server.httpServer.address().port;
@@ -31,7 +32,14 @@ try {
   assert.equal(poll().ok,true);
   browser=await chromium.launch({executablePath:process.env.EEEM12_BROWSER_EXE});
   const context=await browser.newContext({serviceWorkers:"block"});
-  await context.routeWebSocket(/.*/,s=>{external.push("websocket");s.close();});
+  await context.routeWebSocket(/.*/,s=>{
+    const url=new URL(s.url());
+    if(url.protocol==="ws:" && url.host===new URL(origin).host && url.searchParams.has("token")) {
+      s.connectToServer();
+      return;
+    }
+    external.push("websocket");s.close();
+  });
   await context.route(/.*/, async route=>{
     const incoming=route.request();
     const url=new URL(incoming.url());
@@ -39,8 +47,9 @@ try {
       return route.fulfill({json:{appsScriptUrl:endpoint,deviceId}});
     if(url.origin===origin) return route.continue();
     const headers={"access-control-allow-origin":"*"};
-    if(url.href===endpoint+"?action=verification-scope")
-      return route.fulfill({headers,json:cloud.context.doGet({parameter:{action:"verification-scope"}})});
+    if(url.href===endpoint+"?action=production-scope")
+      return route.fulfill({headers,json:{ok:true,transport:"https-telemetry",protocol_version:1,environment:"production",
+        spreadsheet_sha256:"5ffe3e7ce24eee392528db5786546be25f76bbc4fb6b3aeb4717fbf12019a207",production_revision:"eeem11-production-1"}});
     if(url.href!==endpoint){ external.push(url.host); return route.abort("blockedbyclient"); }
     const body=incoming.postDataJSON(), reply=cloud.post(body), page=incoming.frame().page();
     if(body.action==="login" && reply.ok===true) sessions.set(page,reply.session_token);
@@ -100,7 +109,7 @@ try {
   states.seq=41; states.timestamp_ms=now; states.do_mg_l=null; states.alarm_active=true;
   assert.equal(cloud.sensor("fixture-null-sensor",telemetry(now,{seq:41,do_mg_l:null,freq_select:60})).ok,true);
   assert.equal(cloud.post({action:"device-alarm",device_token:token,record_id:"fixture-disconnected",
-    data:{device_id:deviceId,boot_id:states.boot_id,timestamp_ms:now,alarm_code:"SENSOR_DISCONNECT",message:"Sensor disconnected",active:true}}).ok,true);
+    data:{protocol_version:1,device_id:deviceId,boot_id:states.boot_id,timestamp_ms:now,alarm_code:"SENSOR_DISCONNECT",message:"Sensor disconnected",active:true}}).ok,true);
   cloud.context.CacheService.getScriptCache().remove("eeem12-v1-alarms-"+Math.floor(now/30000));
   assert.equal(poll().ok,true);
   await a.bringToFront(); await login(a);
@@ -108,10 +117,19 @@ try {
   await a.locator("#alarms summary").click();
   await expect(a.locator("#alarm-list")).toContainText("SENSOR_DISCONNECT");
   const before=traffic.filter(x=>x.action==="command-submit").length;
+  const submitted=a.waitForResponse(r=>r.url()===endpoint && r.request().method()==="POST" && r.request().postDataJSON().action==="command-submit");
   await a.locator("#system").click();
-  await expect(a.locator("#status")).toContainText(/safety alarm is active/i);
-  assert.equal(traffic.filter(x=>x.action==="command-submit").length,before);
+  assert.equal((await (await submitted).json()).command.status,"queued");
+  const start=poll().command;
+  assert.equal(start.field,"system_enabled");
+  assert.equal(start.value,true);
+  assert.equal(cloud.post({...device,action:"device-command-ack",command_id:start.command_id,status:"rejected",
+    reason:"ALARM_ACTIVE",timestamp_ms:now,executed_at_ms:now,state:states}).status,"rejected");
+  await expect(a.locator("#status")).toContainText("(ALARM_ACTIVE)");
+  await expect(a.locator("#system")).toHaveText("OFF");
+  assert.equal(traffic.filter(x=>x.action==="command-submit").length,before+1);
+  assert.equal(poll().command,null);
   assert.deepEqual(external,[]);
-  console.log("PASS missing DO renders unknown and Sensor alarm active; START rejected in UI; no network egress");
+  console.log("PASS missing DO renders unknown; START reaches controller and displays rejected ACK; no external network egress");
 } catch(e) { console.error(String(e)); process.exitCode=1; }
 finally { if(browser) await browser.close(); await server.close(); }

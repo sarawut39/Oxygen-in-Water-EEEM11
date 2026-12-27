@@ -11,6 +11,7 @@ struct Eeem12Reading {
     bool systemEnabled, motorRunning, valveOpen, modeAuto, vfdManual;
     uint8_t frequencySelectionHz;
     float doMinMgL, doMaxMgL;
+    bool alarmActive = false;
 };
 
 class Eeem12Https;
@@ -27,6 +28,7 @@ struct Eeem12Command {
 struct Eeem12CommandResult {
     bool applied;
     uint64_t decisionAtMs;
+    const char* reason = nullptr;
 };
 
 struct Eeem12ControlHooks {

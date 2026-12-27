@@ -33,14 +33,24 @@
     "do_max": 8,
     "alarm_active": false
   },
+  "state_semantics": {
+    "alarm_active": "Controller alarm state. Current site firmware reports safety-blocking conditions, with DO High advisory only. Informational for delivery; ESP32 decides acceptance or rejection. DO Min/Max settings are frequency control thresholds."
+  },
   "request_fields": {
     "command-submit": ["session_token", "command_id", "boot_id", "connection_id", "field", "value", "expected"],
     "command-status": ["session_token", "command_id"],
     "device-command-poll": ["device_token", "boot_id", "connection_id", "timestamp_ms", "poll_seq", "state"],
     "device-command-ack": ["device_token", "boot_id", "connection_id", "command_id", "status", "executed_at_ms", "timestamp_ms", "state"]
   },
+  "response_fields": {
+    "device-command-poll": ["ok", "server_time_ms", "poll_seq", "command", "poll_after_ms", "bench_control_revision"],
+    "delivery": ["command_id", "boot_id", "connection_id", "field", "value", "expected", "execute_before_ms", "ack_deadline_ms"],
+    "device-command-ack": ["ok", "command_id", "status", "bench_control_revision"]
+  },
   "rejected_ack_required_fields": ["reason"],
-  "rejected_ack_reasons": ["ALARM_ACTIVE", "MODE_REQUIRED", "SYSTEM_STOPPED", "INVALID_STATE", "INVALID_VALUE", "EEPROM_FAILURE", "STATE_CONFLICT", "READBACK_MISMATCH", "STOP_PRIORITY"],
+  "rejected_ack_reasons": ["ALARM_ACTIVE", "MODE_REQUIRED", "SYSTEM_STOPPED", "INVALID_STATE", "INVALID_VALUE", "EEPROM_FAILURE", "STATE_CONFLICT", "READBACK_MISMATCH", "STOP_PRIORITY",
+    "DO_SAFETY_LOW", "PRESSURE_LOW", "PRESSURE_HIGH", "SENSOR_DISCONNECTED", "PZEM_ERROR",
+    "VFD_ERROR", "WIFI_DISCONNECTED", "SENSOR_NOT_READY", "POWER_NOT_READY"],
   "applied_status_readback_fields": ["field", "value", "boot_id", "connection_id", "state_at_ms", "executed_at_ms"],
   "statuses": ["queued", "dispatched", "applied", "rejected", "cancelled", "expired", "timed_out"]
 }

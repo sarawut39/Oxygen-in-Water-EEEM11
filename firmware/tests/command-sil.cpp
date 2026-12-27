@@ -43,6 +43,8 @@ int main() {
     state.frequencySelectionHz = s["freq_select"];
     state.doMinMgL = s["do_min"];
     state.doMaxMgL = s["do_max"];
+    if (!s["alarm_active"].is<bool>()) return 7;
+    state.alarmActive = s["alarm_active"].as<bool>();
     const char* token = input["token"] | "";
     const char* boot = input["boot"] | "";
     const char* link = input["link"] | "";
@@ -86,6 +88,7 @@ int main() {
             if (!bridge.read(confirmed)) return 4;
             if (bridge.result(result)) {
                 if (bridge.result(result)) return 5;
+                if (!result.applied) result.reason = input["reason"] | "INVALID_STATE";
                 Eeem12CommandWire::ack(output["ack"].to<JsonObject>(), token, boot, link,
                     result.decisionAtMs, command, result, confirmed);
                 BlynkWidgetFixture blynk{output["mirror"].to<JsonObject>()};

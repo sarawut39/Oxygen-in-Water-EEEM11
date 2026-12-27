@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { DeviceState, parseLatest, parseReading, sensors, staleAfterMs, offlineAfterMs } from "../src/protocol.ts";
+import { DeviceState, controlRejection, parseLatest, parseReading, sensors, staleAfterMs, offlineAfterMs } from "../src/protocol.ts";
 import { deviceId, telemetry } from "./fixtures.mjs";
 
 const when = 1796947200000;
@@ -28,6 +28,29 @@ test("invalid device, missing sensor, non-finite values, invalid switches and th
   assert.equal(parseReading({ ...reading, seq: -1 }, deviceId), null);
   assert.equal(parseReading({ ...reading, do_min: 10 }, deviceId), null);
   assert.equal(parseReading({ ...reading, do_max: 21 }, deviceId), null);
+});
+
+test("browser validates configuration but defers all operational permissives to ESP32", () => {
+  const valid = [
+    ["system_enabled", true], ["system_enabled", false], ["mode_auto", true], ["mode_auto", false],
+    ["vfd_manual", true], ["vfd_manual", false], ["freq_select", 50], ["freq_select", 60],
+    ["do_min", 4.5], ["do_max", 8.5],
+  ];
+  for (const do_mg_l of [null, 2.5, 5, 9.5]) {
+    for (const mode_auto of [true, false]) {
+      for (const alarm_active of [true, false]) {
+        const state = { ...telemetry(when, { do_mg_l, mode_auto }), alarm_active };
+        for (const [field, value] of valid) assert.equal(controlRejection(field, value, state), null);
+      }
+    }
+  }
+  const state = { ...reading, alarm_active: true };
+  assert.equal(controlRejection("freq_select", 55, state), "INVALID_VALUE");
+  assert.equal(controlRejection("do_min", -1, state), "INVALID_VALUE");
+  assert.equal(controlRejection("do_max", 21, state), "INVALID_VALUE");
+  assert.equal(controlRejection("do_min", NaN, state), "INVALID_VALUE");
+  assert.equal(controlRejection("do_min", 8, state), "THRESHOLD_CHANGED");
+  assert.equal(controlRejection("do_max", 4, state), "THRESHOLD_CHANGED");
 });
 
 test("latest rejects malformed server times, mismatched empty readings and future time tampering", () => {

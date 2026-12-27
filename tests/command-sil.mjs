@@ -20,7 +20,8 @@ app.props.set("COMMAND_CONTROL_ENABLED", "true");
 const session = app.login().session_token;
 const identity = { device_id: contract.device_id, command_protocol_version: contract.command_protocol_version };
 const wire = (extra) => native.exchange({ ...base, now, state, ...extra });
-const keys = (body) => assert.deepEqual(Object.keys(body).sort(), [...common, ...contract.request_fields[body.action]].sort());
+const keys = (body) => assert.deepEqual(Object.keys(body).sort(), [...common, ...contract.request_fields[body.action],
+  ...(body.status === "rejected" ? contract.rejected_ack_required_fields : [])].sort());
 const responseKeys = (body, name) => assert.deepEqual(Object.keys(body).sort(), [...contract.response_fields[name]].sort());
 const poll = () => {
   const body = wire({ op: "poll", seq: seq++ });
@@ -41,7 +42,8 @@ const issue = (field, value) => {
   const reply = poll();
   assert.equal(reply.command.command_id, id);
   responseKeys(reply.command, "delivery");
-  assert.equal(poll().command, null);
+  assert.deepEqual(poll().command, reply.command);
+  assert.equal(wire({ delivery: reply.command, permit: true, last: id }).decoded, false);
   return reply.command;
 };
 assert.equal(poll().command, null);
@@ -53,12 +55,15 @@ for (const field of Object.keys(contract.fields)) {
   assert.equal(result.calls, 1);
   assert.equal(result.ack.status, "applied");
   assert.deepEqual(result.ack.state, { ...state, [field]: settings[field] });
-  assert.deepEqual(result.mirror, result.ack.state);
+  const { alarm_active, ...mirroredState } = result.ack.state;
+  assert.equal(alarm_active, state.alarm_active);
+  assert.deepEqual(result.mirror, mirroredState);
   const receipt = app.post(result.ack);
   responseKeys(receipt, result.ack.action);
   assert.equal(receipt.status, "applied");
   assert.equal(app.post(result.ack).status, "applied");
   Object.assign(state, result.ack.state);
+  assert.equal(poll().command, null);
   assert.equal(app.sensor(`snapshot-${counter}`, telemetry(now, { ...state, boot_id: boot, seq: counter })).ok, true);
   const latest = app.post({ action: "latest", session_token: session });
   assert.deepEqual(JSON.parse(JSON.stringify(latest.control.state)), state);
@@ -72,11 +77,48 @@ for (const bad of [{ last: delivery.command_id }, { link: "other-network" }, { b
   { delivery: { ...delivery, expected: 1 } }, { delivery: { ...delivery, ack_deadline_ms: "invalid" } }]) {
   assert.equal(wire({ delivery, permit: true, ...bad }).decoded, false);
 }
-const revoked = wire({ delivery, permit: false });
+const revoked = wire({ delivery, permit: false, reason: "INVALID_STATE" });
+keys(revoked.ack);
+assert.equal(revoked.ack.reason, "INVALID_STATE");
 assert.equal(revoked.calls, 0);
 assert.equal(revoked.ack.status, "rejected");
 assert.equal(app.post(revoked.ack).status, "rejected");
 assert.equal(wire({ delivery, permit: true, delay_ms: 8000 }).calls, 0);
 assert.equal(wire({ delivery, permit: true, state: { ...state, system_enabled: false } }).calls, 0);
 assert.equal(wire({ delivery, permit: true, abandon: true }).calls, 0);
+state.alarm_active = true;
+state.system_enabled = false;
+state.vfd_manual = false;
+now += 30000;
+poll();
+for (const [field, reason] of [["system_enabled", "ALARM_ACTIVE"], ["vfd_manual", "SYSTEM_STOPPED"]]) {
+  const request = issue(field, true);
+  const result = wire({ delivery: request, permit: false, reason });
+  keys(result.ack);
+  assert.equal(result.calls, 0);
+  assert.equal(result.ack.status, "rejected");
+  assert.equal(result.ack.reason, reason);
+  assert.deepEqual(result.ack.state, state);
+  assert.equal(app.post(result.ack).status, "rejected");
+  const status = app.post({ ...identity, action: "command-status", session_token: session, command_id: request.command_id });
+  assert.equal(status.command.reason, reason);
+  assert.equal(status.command.readback, undefined);
+  assert.equal(poll().command, null);
+  now += 100;
+}
+state.system_enabled = true;
+poll();
+const manualStart = issue("vfd_manual", true);
+const rejectedManual = wire({ delivery: manualStart, permit: false, reason: "ALARM_ACTIVE" });
+keys(rejectedManual.ack);
+assert.equal(rejectedManual.calls, 0);
+assert.deepEqual(rejectedManual.ack.state, state);
+assert.equal(app.post(rejectedManual.ack).status, "rejected");
+now += 100;
+const stop = issue("system_enabled", false);
+const stopped = wire({ delivery: stop, permit: true });
+keys(stopped.ack);
+assert.equal(stopped.calls, 1);
+assert.deepEqual(stopped.ack.state, { ...state, system_enabled: false });
+assert.equal(app.post(stopped.ack).status, "applied");
 console.log("PASS Native command codec, controller mailbox and Blynk mirror ↔ Apps Script VM, six settings, duplicate ACK, expiry, stale state, link mismatch, interlock denial and abandoned command");

@@ -75,7 +75,7 @@ static Eeem12Reading observe()
         pzemManager.getFrequency(), pzemManager.getPowerFactor(), pumpController.getCurrentFrequencyHz(),
         systemEnabled, pumpController.isMotorRunning(), pumpController.isValveOpen(),
         pumpController.getOperationMode() == MODE_AUTO, manualRunSelected,
-        static_cast<uint8_t>(freq50Selected ? 50 : 60), doMinThresholdMgl, doMaxThresholdMgl};
+        static_cast<uint8_t>(freq50Selected ? 50 : 60), doMinThresholdMgl, doMaxThresholdMgl, alarmManager.hasActiveAlarm()};
 }
 
 static bool applyHttps(const Eeem12Command& command)

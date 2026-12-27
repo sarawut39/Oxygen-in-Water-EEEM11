@@ -16,9 +16,13 @@ const COMMAND_LIMIT = 12;
 const COMMAND_DAILY_LIMIT = 60;
 const COMMAND_DAY_MS = 86400000;
 const DEVICE_REASONS = ["ALARM_ACTIVE", "MODE_REQUIRED", "SYSTEM_STOPPED", "INVALID_STATE",
-  "INVALID_VALUE", "EEPROM_FAILURE", "STATE_CONFLICT", "READBACK_MISMATCH", "STOP_PRIORITY"];
+  "INVALID_VALUE", "EEPROM_FAILURE", "STATE_CONFLICT", "READBACK_MISMATCH", "STOP_PRIORITY",
+  "DO_SAFETY_LOW", "PRESSURE_LOW", "PRESSURE_HIGH", "SENSOR_DISCONNECTED", "PZEM_ERROR",
+  "VFD_ERROR", "WIFI_DISCONNECTED", "SENSOR_NOT_READY", "POWER_NOT_READY"];
 
 function commandState_(state) {
+  // alarm_active reports controller alarm state (safety-blocking conditions on current firmware).
+  // The controller decides operational permissives; command delivery does not gate on this flag.
   const switches = ["system_enabled", "mode_auto", "vfd_manual", "motor_running", "valve_open", "alarm_active"];
   if (!object_(state) || !switches.every((key) => typeof state[key] === "boolean") ||
       ![50, 60].includes(state.freq_select) || !limit_(state.do_min) || !limit_(state.do_max) ||

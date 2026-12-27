@@ -14,6 +14,8 @@ export type Reading = {
   freq_select: 50 | 60; do_min: number; do_max: number;
 } & Record<(typeof sensors)[number], number | null> & Record<(typeof switches)[number], boolean>;
 
+// alarm_active reports controller alarm state (safety-blocking conditions on current firmware).
+// It is informational for command delivery.
 export type ControlState = Pick<Reading, "system_enabled" | "mode_auto" | "vfd_manual" | "motor_running" |
   "valve_open" | "freq_select" | "do_min" | "do_max"> & { alarm_active: boolean };
 export type ControlField = Exclude<keyof ControlState, "motor_running" | "valve_open" | "alarm_active">;
@@ -150,14 +152,8 @@ export function sameControlValue(a: unknown, b: unknown) {
 }
 
 export function controlRejection(field: ControlField, value: boolean | number, state: ControlState) {
-  if (field === "system_enabled" && value === true && state.alarm_active) return "ALARM_ACTIVE";
-  if (field === "mode_auto" && value === false && state.system_enabled && state.vfd_manual &&
-      !state.motor_running && state.alarm_active) return "ALARM_ACTIVE";
-  if (field === "vfd_manual") {
-    if (state.mode_auto) return "MODE_REQUIRED";
-    if (value === true && !state.system_enabled) return "SYSTEM_STOPPED";
-    if (value === true && state.alarm_active) return "ALARM_ACTIVE";
-  }
+  // The controller decides operational permissives using its current safety inputs.
+  // Only validate requested configuration values here.
   if (field === "freq_select" && value !== 50 && value !== 60) return "INVALID_VALUE";
   if (field === "do_min" || field === "do_max") {
     if (!limit(value)) return "INVALID_VALUE";

@@ -69,23 +69,26 @@ async function suite({ config, post, wire, now, sleep, report }) {
         const delivery = await deliver(submitted);
         const result = firmware(delivery, true);
         require(result.decoded && result.calls === 1 && result.ack?.status === "applied" &&
-          same(result.ack.state, { ...state, [field]: value }) && same(result.mirror, result.ack.state), "firmware ACK or mirror mismatched");
+          same(result.ack.state, { ...state, [field]: value }), "firmware ACK mismatched");
+        const { alarm_active, ...mirroredState } = result.ack.state;
+        require(alarm_active === state.alarm_active && same(result.mirror, mirroredState) &&
+          keys(result.mirror, Object.keys(mirroredState)), "Blynk mirror mismatched");
         const ack = await post(result.ack);
         require(ack.ok && same(ack, { status: "applied", command_id: submitted.command_id }), "Cloud ACK rejected", ack);
         Object.assign(state, result.ack.state);
         const timestamp_ms = now();
         const do_mg_l = 5 + points.length / 4;
-        const reading = telemetry(timestamp_ms, { ...state, boot_id: runId, seq: points.length + 1, do_mg_l });
+        const reading = telemetry(timestamp_ms, { ...mirroredState, boot_id: runId, seq: points.length + 1, do_mg_l });
         const saved = await post({ action: "device-telemetry", device_token: config.device_token,
           record_id: `${runId}-${reading.seq}`, data: reading });
         require(saved.ok && saved.record_id === `${runId}-${reading.seq}`, "TEST Sheets write rejected", saved);
         const latest = await post({ action: "latest", session_token: session });
         const status = await commandStatus(submitted.command_id);
-        require(latest.ok && same(latest.reading, reading) && status.command?.status === "applied", "Website readback did not match ACK");
+        require(latest.ok && same(latest.reading, reading) && same(latest.control?.state, state) && status.command?.status === "applied", "Website readback did not match ACK");
         points.push({ time: timestamp_ms, value: do_mg_l });
         if (field === "system_enabled") {
           require((await post(result.ack)).status === "applied", "identical ACK retry not idempotent");
-          require((await post({ ...result.ack, status: "rejected" })).error === "COMMAND_CONFLICT", "conflicting ACK was accepted");
+          require((await post({ ...result.ack, status: "rejected", reason: "INVALID_STATE" })).error === "COMMAND_CONFLICT", "conflicting ACK was accepted");
           require((await post(submitted)).command?.status === "applied", "identical submit retried execution");
           require((await poll()).command === null, "duplicate command redelivered");
         }

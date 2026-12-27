@@ -13,6 +13,7 @@ void controlState(JsonObject target, const Eeem12Reading& state) {
     target["freq_select"] = state.frequencySelectionHz;
     target["do_min"] = state.doMinMgL;
     target["do_max"] = state.doMaxMgL;
+    target["alarm_active"] = state.alarmActive;
 }
 
 struct CommandField {
@@ -107,6 +108,7 @@ void ack(JsonObject body, const char* token, const char* boot, const char* link,
     envelope(body, "device-command-ack", token, boot, link, timestamp, reading);
     body["command_id"] = command.id;
     body["status"] = result.applied ? "applied" : "rejected";
+    if (!result.applied) body["reason"] = result.reason ? result.reason : "INVALID_STATE";
     body["executed_at_ms"] = result.decisionAtMs;
 }
 }

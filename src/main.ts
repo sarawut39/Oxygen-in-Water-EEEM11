@@ -141,9 +141,18 @@ const rejectedCommands: Record<string, string> = {
   COMMAND_CONFLICT: "Command conflict",
   STATE_CHANGED: "Setting changed at ESP32. Review the current state",
   STATE_CONFLICT: "Command rejected: the setting changed before ESP32 could apply it",
-  ALARM_ACTIVE: "Command blocked: a safety alarm is active",
-  MODE_REQUIRED: "Command blocked: VFD Manual requires MANUAL mode",
-  SYSTEM_STOPPED: "Command blocked: the system is OFF",
+  ALARM_ACTIVE: "Command rejected by ESP32: an alarm is active",
+  DO_SAFETY_LOW: "Command rejected by ESP32: DO below the independent safety limit",
+  PRESSURE_LOW: "Command rejected by ESP32: pressure below the safety limit",
+  PRESSURE_HIGH: "Command rejected by ESP32: pressure above the safety limit",
+  SENSOR_DISCONNECTED: "Command rejected by ESP32: sensor disconnected or invalid",
+  PZEM_ERROR: "Command rejected by ESP32: power meter communication fault",
+  VFD_ERROR: "Command rejected by ESP32: VFD fault",
+  WIFI_DISCONNECTED: "Command rejected by ESP32: Wi-Fi fault",
+  SENSOR_NOT_READY: "Command rejected by ESP32: safety sensor readings are not ready",
+  POWER_NOT_READY: "Command rejected by ESP32: power measurements are not ready",
+  MODE_REQUIRED: "Command rejected by ESP32: VFD Manual requires MANUAL mode",
+  SYSTEM_STOPPED: "Command rejected by ESP32: the system is OFF",
   INVALID_STATE: "Command rejected: the current ESP32 state does not allow this change",
   INVALID_VALUE: "Invalid value: enter a number from 0 to 20 mg/L for a DO limit",
   THRESHOLD_CHANGED: "DO Min must be lower than DO Max",
@@ -274,7 +283,7 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
       });
     }
     if (outcome?.status === "rejected" && outcome.reason && rejectedCommands[outcome.reason])
-      session.commandMessage = rejectedCommands[outcome.reason];
+      session.commandMessage = rejectedCommands[outcome.reason] + " (" + outcome.reason + ")";
     if (outcome?.status === "cancelled" && outcome.reason === "LINK_CHANGED")
       session.commandMessage = "Command cancelled: ESP32 control link changed";
     if (outcome?.status === "cancelled" && outcome.reason === "SESSION_REVOKED")

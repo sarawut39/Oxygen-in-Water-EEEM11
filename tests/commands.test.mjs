@@ -94,6 +94,41 @@ test("all six settings retain their ID and original deadline on redelivery and r
   assert.equal(app.metrics.sheetOpens, 0);
 });
 
+test("controller-specific safety rejection reasons pass through unchanged and STOP remains deliverable", () => {
+  const { state, enable, advance, request, submit, poll, status, ack } = scenario();
+  enable();
+  state.alarm_active = true;
+  assert.equal(poll().ok, true);
+  const reasons = ["DO_SAFETY_LOW", "PRESSURE_LOW", "PRESSURE_HIGH", "SENSOR_DISCONNECTED", "PZEM_ERROR",
+    "VFD_ERROR", "WIFI_DISCONNECTED", "SENSOR_NOT_READY", "POWER_NOT_READY"];
+  for (const reason of reasons) {
+    assert.ok(contract.rejected_ack_reasons.includes(reason));
+    const entry = request();
+    assert.equal(submit(entry).command.status, "queued");
+    const command = poll().command;
+    assert.equal(command.command_id, entry.command_id);
+    assert.equal(ack(command, { status: "rejected", reason: "UNRECOGNIZED_FAULT" }).error, "BAD_ACK");
+    assert.equal(ack(command, { status: "rejected", reason }).status, "rejected");
+    assert.equal(ack(command, { status: "rejected", reason }).status, "rejected");
+    const rejected = status(entry.command_id);
+    assert.equal(rejected.reason, reason);
+    assert.equal(rejected.status, "rejected");
+    assert.equal(rejected.readback, undefined);
+    assert.equal(state.system_enabled, false);
+    assert.equal(poll().command, null);
+    advance(100);
+  }
+  state.system_enabled = true;
+  assert.equal(poll().ok, true);
+  const stop = request("system_enabled", false);
+  assert.equal(submit(stop).command.status, "queued");
+  const command = poll().command;
+  assert.equal(command.command_id, stop.command_id);
+  state.system_enabled = false;
+  assert.equal(ack(command).status, "applied");
+  assert.equal(status(stop.command_id).readback.value, false);
+});
+
 test("a lost redirect can recover on the same link before execution expires, without extending the deadline", () => {
   const { enable, advance, poll, request, submit, status } = scenario();
   enable();
