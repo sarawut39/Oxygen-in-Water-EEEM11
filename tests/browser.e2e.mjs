@@ -516,63 +516,126 @@ test("a lost submit response queries its original ID and never resubmits", { tim
   } });
 });
 
-test("controller alarm and mode rejections are explained and a bare applied status is never success", async () => {
+test("controller safety rejection, AUTO manual lockout, and bare applied ACK are handled", async () => {
   let appForStatus;
-  await scenario(async ({ page, app, now, login, calls }) => {
+  await scenario(async ({ page, app, now, advance, login, calls }) => {
     appForStatus = app;
-    const reading = telemetry(now(), { do_mg_l: 0 });
+    const reading = telemetry(now());
     app.sensor("bench-idle", reading);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
     const state = { ...reading, alarm_active: true };
-    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
-      boot_id: state.boot_id, connection_id: "bench-idle" };
-    const poll = (seq) => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq, state });
-    assert.equal(poll(0).ok, true);
+    const device = { command_protocol_version: 1, device_id: config.deviceId,
+      device_token: fakeDeviceToken(), boot_id: state.boot_id, connection_id: "bench-idle" };
+    let seq = 0;
+    const poll = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    const ack = (command, status, reason) => app.post({ ...device, action: "device-command-ack",
+      command_id: command.command_id, status, ...(reason ? { reason } : {}), timestamp_ms: now(), executed_at_ms: now(), state });
+    const clickQueued = async (id) => {
+      const submit = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit");
+      await page.locator("#" + id).click();
+      assert.equal((await (await submit).json()).command.status, "queued");
+      advance(1);
+      return poll().command;
+    };
+    assert.equal(poll().ok, true);
     await page.goto(pageUrl);
     await login();
     await expect(page.locator("#system")).toHaveText("OFF");
-    let seq = 1;
-    let submits = 0;
-    for (const [id, field, reason, message] of [
-      ["system", "system_enabled", "ALARM_ACTIVE", "an alarm is active"],
-      ["manual", "vfd_manual", "MODE_REQUIRED", "requires MANUAL mode"],
-    ]) {
-      const pending = page.waitForResponse((response) => response.request().postDataJSON()?.action === "command-submit");
-      await page.locator("#" + id).click();
-      assert.equal((await (await pending).json()).command.status, "queued");
-      await expect(page.locator("#status")).toContainText("Waiting for ESP32 acknowledgement");
-      await expect(page.locator("#" + id)).toHaveText("OFF");
-      const command = poll(seq++).command;
-      assert.equal(command.field, field);
-      assert.equal(command.value, true);
-      assert.equal(app.post({ ...device, action: "device-command-ack", command_id: command.command_id,
-        status: "rejected", reason, timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
-      await expect(page.locator("#status")).toContainText(message);
-      await expect(page.locator("#status")).toContainText("(" + reason + ")");
-      await expect(page.locator("#status")).not.toContainText("Command confirmed by ESP32");
-      await expect(page.locator("#status")).not.toContainText("Control link unavailable or busy");
-      await expect(page.locator("#" + id)).toHaveText("OFF");
-      assert.equal(calls.filter((name) => name === "command-submit").length, ++submits);
-      assert.equal(poll(seq++).command, null);
-    }
-    assert.equal(calls.filter((name) => name === "command-submit").length, 2);
-    const submit = page.waitForResponse((response) => response.request().postDataJSON()?.action === "command-submit");
-    await page.locator("#hz").click();
-    assert.equal((await (await submit).json()).command.status, "queued");
-    const queued = poll(seq++).command;
+    const start = await clickQueued("system");
+    assert.equal(start.field, "system_enabled");
+    assert.equal(ack(start, "rejected", "ALARM_ACTIVE").status, "rejected");
+    await expect(page.locator("#status")).toContainText("Command rejected by ESP32: an alarm is active");
+    await expect(page.locator("#system")).toHaveText("OFF");
+    await expect(page.locator("#manual")).toBeDisabled();
+    await expect(page.locator("#hz")).toBeDisabled();
+    const count = calls.filter(name => name === "command-submit").length;
+    await page.locator("#manual").dispatchEvent("click");
+    await page.locator("#hz").dispatchEvent("click");
+    assert.equal(calls.filter(name => name === "command-submit").length, count);
+    const mode = await clickQueued("mode");
+    assert.equal(mode.field, "mode_auto");
+    state.mode_auto = false;
+    state.vfd_manual = false;
+    assert.equal(ack(mode, "applied").status, "applied");
+    await expect(page.locator("#mode")).toHaveText("Manual");
+    await expect(page.locator("#hz")).toBeEnabled();
+    const queued = await clickQueued("hz");
     assert.equal(queued.field, "freq_select");
     state.freq_select = 60;
-    assert.equal(app.post({ ...device, action: "device-command-ack", command_id: queued.command_id,
-      status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
+    assert.equal(ack(queued, "applied").status, "applied");
     await expect(page.locator("#status")).toContainText("could not be confirmed from ESP32 state readback");
     await expect(page.locator("#system")).toHaveText("OFF");
   }, { override(request) {
     if (request.action !== "command-status") return;
     const answer = appForStatus.post(request);
-    if (answer.command?.status === "applied") delete answer.command.readback;
+    if (answer.command?.status === "applied" && answer.command?.readback?.field === "freq_select") delete answer.command.readback;
     return answer;
   } });
 });
+
+test("confirmed mode transitions preserve V12 and V21, reset V20, and gate manual widgets", { timeout: 50000 }, async () => {
+  await scenario(async ({ page, app, now, advance, login, calls }) => {
+    const state = { ...telemetry(now(), { system_enabled: true, mode_auto: false,
+      vfd_manual: true, motor_running: true, valve_open: true, freq_select: 50 }), alarm_active: false };
+    app.sensor("manual-running", state);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "mode-transition" };
+    let seq = 0;
+    const poll = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    const acknowledge = (command) => app.post({ ...device, action: "device-command-ack", command_id: command.command_id,
+      status: "applied", timestamp_ms: now(), executed_at_ms: now(), state });
+    async function submit(id) {
+      const response = page.waitForResponse(r => r.request().postDataJSON()?.action === "command-submit");
+      await page.locator("#" + id).click();
+      assert.equal((await (await response).json()).command.status, "queued");
+      advance(1);
+      return poll().command;
+    }
+    assert.equal(poll().ok, true);
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#system")).toHaveText("ON");
+    await expect(page.locator("#mode")).toHaveText("Manual");
+    await expect(page.locator("#manual")).toHaveText("ON");
+    await expect(page.locator("#hz")).toHaveText("50 Hz");
+    const enterAuto = await submit("mode");
+    assert.equal(enterAuto.field, "mode_auto");
+    await expect(page.locator("#mode")).toHaveText("Manual");
+    await expect(page.locator("#manual")).toBeDisabled();
+    await expect(page.locator("#manual")).toHaveText("ON");
+    state.mode_auto = true; state.vfd_manual = false;
+    assert.equal(acknowledge(enterAuto).status, "applied");
+    await expect(page.locator("#mode")).toHaveText("Auto");
+    await expect(page.locator("#system")).toHaveText("ON");
+    await expect(page.locator("#manual")).toHaveText("OFF");
+    await expect(page.locator("#manual")).toBeDisabled();
+    await expect(page.locator("#hz")).toBeDisabled();
+    await expect(page.locator("#hz")).toHaveText("50 Hz");
+    await expect(page.locator("#pump")).toHaveAttribute("data-on", "true");
+    const count = calls.filter(name => name === "command-submit").length;
+    await page.locator("#manual").dispatchEvent("click");
+    await page.locator("#hz").dispatchEvent("click");
+    assert.equal(calls.filter(name => name === "command-submit").length, count);
+    const enterManual = await submit("mode");
+    state.mode_auto = false; state.vfd_manual = false; state.motor_running = false; state.valve_open = false;
+    assert.equal(acknowledge(enterManual).status, "applied");
+    await expect(page.locator("#mode")).toHaveText("Manual");
+    await expect(page.locator("#system")).toHaveText("ON");
+    await expect(page.locator("#manual")).toHaveText("OFF");
+    await expect(page.locator("#hz")).toHaveText("50 Hz");
+    await expect(page.locator("#pump")).toHaveAttribute("data-on", "false");
+    await expect(page.locator("#manual")).toBeEnabled();
+    await expect(page.locator("#hz")).toBeEnabled();
+    const freshStart = await submit("manual");
+    assert.equal(freshStart.field, "vfd_manual");
+    assert.equal(freshStart.value, true);
+    state.vfd_manual = true; state.motor_running = true;
+    assert.equal(acknowledge(freshStart).status, "applied");
+    await expect(page.locator("#manual")).toHaveText("ON");
+    assert.equal(calls.filter(name => name === "command-submit").length, 3);
+  });
+});
+
 
 for (const currentFirmware of [true, false]) {
   test(`switch to Manual with an armed VFD during an alarm (${currentFirmware ? "current" : "legacy"} firmware ACK)`, async () => {
@@ -999,4 +1062,29 @@ test("persistent production health failure stops after three attempts and leaves
     await route.fulfill({status:503, body:"temporary", headers:{"access-control-allow-origin":"*"}});
     return false;
   }});
+});
+
+
+test("historical alarm activations do not remain active after clear or reboot", async () => {
+  await scenario(async ({page, app, login, now}) => {
+    const reading=telemetry(now(), {boot_id:"current-boot"});
+    assert.equal(app.sensor("alarm-current-reading",reading).ok,true);
+    const at=now();
+    const record=(id,boot,code,active,timestamp)=>app.post({action:"device-alarm",device_token:fakeDeviceToken(),record_id:id,
+      data:{device_id:config.deviceId,boot_id:boot,alarm_code:code,message:id,active,timestamp_ms:timestamp}});
+    assert.equal(record("past-active","past-boot","DO_LOW",true,at-4000).ok,true);
+    assert.equal(record("legacy-active","current-boot","SYSTEM_ALARM",true,at-3000).ok,true);
+    assert.equal(record("pressure-start","current-boot","PRESSURE_LOW",true,at-2000).ok,true);
+    assert.equal(record("pressure-clear","current-boot","PRESSURE_LOW",false,at-1000).ok,true);
+    assert.equal(record("current-active","current-boot","DO_HIGH",true,at-500).ok,true);
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#status")).toContainText("Live");
+    await page.locator("#alarms summary").click();
+    await expect(page.locator("#active-alarms")).toHaveText("(1 active)");
+    for(const message of ["past-active","legacy-active","pressure-start"]) {
+      await expect(page.locator("#alarm-list li").filter({hasText:message})).toContainText("Triggered");
+    }
+    await expect(page.locator("#alarm-list li").filter({hasText:"pressure-clear"})).toContainText("Cleared");
+    await expect(page.locator("#alarm-list li").filter({hasText:"current-active"})).toContainText("Active");
+  });
 });

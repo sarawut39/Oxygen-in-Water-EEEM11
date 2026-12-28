@@ -497,15 +497,26 @@ function readAlarms_(props, now) {
   const sheet = sheet_(workbook_(props), "Alarm_History", ALARM_HEADERS);
   const count = sheet.getLastRow() - 1;
   const rows = count > 0 ? sheet.getRange(2, 1, count, ALARM_HEADERS.length).getValues() : [];
-  const alarms = rows
-    .filter(([t, device, boot, , code, message, status]) => device === DEVICE_ID && epoch_(t) &&
+  const valid = rows.reverse().filter(([t, device, boot, , code, message, status]) => device === DEVICE_ID && epoch_(t) &&
       t >= now - RETENTION_MS && t <= now && id_(boot) && id_(code) &&
       typeof message === "string" && typeof status === "boolean")
-    .sort((a, b) => b[0] - a[0]).slice(0, 100)
-    .map(([t, , boot, , code, message, status]) => ({
-      timestamp_ms: t, boot_id: boot, alarm_code: code, message: readText_(message), active: status,
-    }));
-  return { ok: true, alarms };
+    .sort((a, b) => b[0] - a[0]);
+  const asAlarm = ([t, , boot, , code, message, status]) => ({
+    timestamp_ms: t, boot_id: boot, alarm_code: code, message: readText_(message), active: status,
+  });
+  const alarms = valid.slice(0, 100).map(asAlarm);
+  // The journal view is limited to 100 rows. An older unresolved alarm still
+  // belongs to the latest alarm boot, while generic legacy events cannot prove
+  // that a particular alarm is currently active.
+  const current = new Map();
+  const boot = valid.length ? valid[0][2] : null;
+  for (const row of valid) {
+    if (row[2] !== boot || row[4] === "SYSTEM_ALARM" || current.has(row[4])) continue;
+    if (current.size < 100) current.set(row[4], {
+      timestamp_ms: row[0], boot_id: row[2], alarm_code: row[4], active: row[6],
+    });
+  }
+  return { ok: true, alarms, current_alarms: Array.from(current.values()) };
 }
 
 function retentionRanges_(rows, cutoff) {

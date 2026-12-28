@@ -4,6 +4,7 @@ export type Point = { time: number; value: number };
 export type HistoryAlarm = {
   timestamp_ms: number; boot_id: string; alarm_code: string; message: string; active: boolean;
 };
+export type AlarmStatus = Omit<HistoryAlarm, "message">;
 export type Session = { token: string; expiresAt: number };
 export const sessionError = "SESSION_INVALID";
 export const benchControlRevision = "bench-control-4-latency-3";
@@ -134,8 +135,13 @@ export class HistoryApi {
   async alarms(token: string, signal: AbortSignal) {
     const data = await this.post({ action: "alarms", session_token: token }, { signal });
     if (!Array.isArray(data.alarms) || data.alarms.length > 100) throw new Error("HTTPS_UNAVAILABLE");
-    return data.alarms.filter((a): a is HistoryAlarm => isObject(a) && epoch(a.timestamp_ms) &&
-      validId(a.boot_id) && validId(a.alarm_code) && typeof a.message === "string" &&
-      typeof a.active === "boolean");
+    const validAlarm = (a: unknown): a is HistoryAlarm => isObject(a) && epoch(a.timestamp_ms) &&
+      validId(a.boot_id) && validId(a.alarm_code) && typeof a.message === "string" && typeof a.active === "boolean";
+    const alarms = data.alarms.filter(validAlarm);
+    const current = data.current_alarms === undefined ? alarms : data.current_alarms;
+    if (!Array.isArray(current) || current.length > 100) throw new Error("HTTPS_UNAVAILABLE");
+    const validStatus = (a: unknown): a is AlarmStatus => isObject(a) && epoch(a.timestamp_ms) &&
+      validId(a.boot_id) && validId(a.alarm_code) && typeof a.active === "boolean";
+    return { alarms, current: current.filter(validStatus) };
   }
 }

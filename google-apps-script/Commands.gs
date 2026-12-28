@@ -12,8 +12,11 @@ const COMMAND_WAIT_MS = 25000;
 const COMMAND_EXECUTE_MS = 8000;
 const COMMAND_ACK_GRACE_MS = 15000;
 const COMMAND_KEEP_MS = 300000;
-const COMMAND_LIMIT = 12;
-const COMMAND_DAILY_LIMIT = 60;
+const COMMAND_LIMIT = 24;
+const COMMAND_DAILY_LIMIT = 180;
+const COMMAND_REPLAY_KEEP_MS = 100000; // ID acceptance is 90s + 5s future tolerance.
+const COMMAND_NORMAL_BYTES = 7000;
+const COMMAND_STOP_BYTES = 8000; // reserve space for the terminal ACK below 9 KB.
 const COMMAND_DAY_MS = 86400000;
 const DEVICE_REASONS = ["ALARM_ACTIVE", "MODE_REQUIRED", "SYSTEM_STOPPED", "INVALID_STATE",
   "INVALID_VALUE", "EEPROM_FAILURE", "STATE_CONFLICT", "READBACK_MISMATCH", "STOP_PRIORITY",
@@ -96,6 +99,34 @@ function isStop_(item) {
   return item.field === "system_enabled" && item.value === false;
 }
 
+function fitCommandLedger_(ledger, stop, now) {
+  const maxItems = COMMAND_LIMIT + (stop ? 1 : 0);
+  const maxBytes = stop ? COMMAND_STOP_BYTES : COMMAND_NORMAL_BYTES;
+  // All journal strings are validated ASCII IDs, field names, or fixed reasons.
+  // Retain results for five minutes when space allows. A terminal entry older
+  // than 100s cannot be replayed because its issue ID is outside the 90s window.
+  while (ledger.items.length > maxItems || JSON.stringify(ledger).length > maxBytes) {
+    const index = ledger.items.findIndex(item => {
+      const status = commandStatus_(item, now);
+      return status !== "queued" && status !== "dispatched" &&
+        (stop || now - item.created_at_ms >= COMMAND_REPLAY_KEEP_MS);
+    });
+    if (index < 0) fail_("COMMAND_LIMIT");
+    const removed = ledger.items.splice(index, 1)[0];
+    if (stop) {
+      // STOP may retire an older completed entry to make room even during
+      // bursts. Fence its issued ID before removing its deduplication record.
+      const issued = Number(removed.command_id.slice(0, 13));
+      if (isStop_(removed)) {
+        if (issued >= now - 90000) {
+          if (!Array.isArray(ledger.retired_stop_ids)) ledger.retired_stop_ids = [];
+          ledger.retired_stop_ids.push(removed.command_id);
+        }
+      } else ledger.last_stop_request_ms = Math.max(ledger.last_stop_request_ms || 0, issued);
+    }
+  }
+}
+
 function commandSubmit_(props, body, now) {
   const session = requireSession_(props, body.session_token, now);
   commandEnabled_(props);
@@ -120,6 +151,8 @@ function commandSubmit_(props, body, now) {
   if (!presence || !commandLink_(body, presence)) fail_("DEVICE_OFFLINE");
   const stop = isStop_(body);
   if (!stop && +id[1] <= (ledger.last_stop_request_ms || 0)) fail_("STOP_PRIORITY");
+  ledger.retired_stop_ids = (ledger.retired_stop_ids || []).filter(retired => Number(retired.slice(0, 13)) >= now - 90000);
+  if (stop && ledger.retired_stop_ids.includes(body.command_id)) fail_("STOP_PRIORITY");
   if (stop ? typeof body.expected !== "boolean" : !sameSetting_(presence.state[body.field], body.expected))
     fail_("STATE_CHANGED");
   if (!commandThreshold_(body.field, body.value, presence.state)) fail_("BAD_COMMAND");
@@ -129,15 +162,17 @@ function commandSubmit_(props, body, now) {
     ledger.window_start_ms = now;
     ledger.count = 0;
   }
-  // Allow a STOP to enter a full normal journal without removing replay records.
-  const slotLimit = stop ? COMMAND_LIMIT + 1 : COMMAND_LIMIT;
-  const dailyLimit = stop ? COMMAND_DAILY_LIMIT + 2 : COMMAND_DAILY_LIMIT;
-  if (ledger.items.length >= slotLimit || ledger.count >= dailyLimit) fail_("COMMAND_LIMIT");
+  // Normal commands are budgeted; an authenticated STOP is prioritized even
+  // when the normal daily allowance or journal capacity has been reached.
+  if (!stop && ledger.count >= COMMAND_DAILY_LIMIT) fail_("COMMAND_LIMIT");
   for (const item of active) {
     item.status = "cancelled";
     item.reason = "STOP_PRIORITY";
   }
-  if (stop) ledger.last_stop_request_ms = Math.max(now, +id[1]);
+  if (stop) {
+    ledger.last_stop_request_ms = Math.max(ledger.last_stop_request_ms || 0, now, +id[1]);
+
+  }
   const item = {
     command_id: body.command_id, boot_id: presence.boot_id, connection_id: presence.connection_id,
     field: body.field, value: body.value, expected: body.expected, owner: session.key, created_at_ms: now,
@@ -145,7 +180,8 @@ function commandSubmit_(props, body, now) {
     status: "queued",
   };
   ledger.items.push(item);
-  ledger.count++;
+  if (!stop) ledger.count++;
+  fitCommandLedger_(ledger, stop, now);
   saveCommands_(props, ledger);
   // At most one bounded burst per newly accepted command; status reads and retries
   // of an existing ID never extend the burst or consume a new command slot.

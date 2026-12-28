@@ -157,32 +157,60 @@ test("an ACK after a presence lapse records an earlier decision without reviving
   assert.equal(app.context.commandPresence_(when + contract.timing_ms.presence + 1), null);
 });
 
-test("command ledger bounds daily acceptance and rejects replayed IDs after the retention window", () => {
-  const { enable, advance, poll, request, state, submit, ack } = scenario();
-  enable();
-  poll();
+test("command ledger bounds normal daily acceptance and reserves STOP after the allowance", () => {
+  const { app, enable, advance, poll, request, state, submit, ack } = scenario();
+  enable(); poll();
   let first;
-  for (let i = 0; i < 60; i++) {
-    const entry = request("system_enabled", !state.system_enabled);
+  for (let i = 0; i < 180; i++) {
+    const entry = request("mode_auto", !state.mode_auto);
     first ??= entry;
     assert.equal(submit(entry).command.status, "queued");
     const command = poll().command;
-    state.system_enabled = command.value;
+    state.mode_auto = command.value;
     assert.equal(ack(command).status, "applied");
-    advance(30000);
-    poll();
+    assert.ok(app.props.get("EEEM12_COMMANDS_V1").length < 9000);
+    advance(30000); poll();
   }
   assert.equal(submit(first).error, "BAD_COMMAND_ID");
-  assert.equal(submit(request("system_enabled", !state.system_enabled)).error, "COMMAND_LIMIT");
-  for (let i = 0; i < 2; i++) {
-    const stop = submit(request("system_enabled", false)).command;
+  assert.equal(submit(request("mode_auto", !state.mode_auto)).error, "COMMAND_LIMIT");
+  for (let i = 0; i < 5; i++) {
+    const entry = request("system_enabled", false);
+    const stop = submit(entry).command;
+    assert.equal(stop.status, "queued");
     const command = poll().command;
     assert.equal(command.command_id, stop.command_id);
+    state.system_enabled = false;
     assert.equal(ack(command).status, "applied");
-    advance(30000);
-    poll();
+    assert.equal(submit(entry).command.status, "applied");
+    advance(30000); poll();
   }
-  assert.equal(submit(request("system_enabled", false)).error, "COMMAND_LIMIT");
+  assert.equal(JSON.parse(app.props.get("EEEM12_COMMANDS_V1")).count, 180);
+  assert.equal(submit(request("mode_auto", !state.mode_auto)).error, "COMMAND_LIMIT");
+});
+
+test("sustained commands reclaim only expired replay records within the property budget", () => {
+  const { app, enable, advance, poll, request, state, submit, ack } = scenario();
+  enable(); poll();
+  let first;
+  for (let i = 0; i < 30; i++) {
+    const entry = request("mode_auto", !state.mode_auto);
+    first ??= entry;
+    assert.equal(submit(entry).command?.status, "queued");
+    const command = poll().command;
+    state.mode_auto = command.value;
+    assert.equal(ack(command).status, "applied");
+    assert.ok(app.props.get("EEEM12_COMMANDS_V1").length < 9000);
+    assert.equal(submit(entry).command.status, "applied");
+    advance(15000); poll();
+  }
+  assert.equal(submit(first).error, "BAD_COMMAND_ID");
+  state.system_enabled = true; poll();
+  const stop = request("system_enabled", false);
+  assert.equal(submit(stop).command.status, "queued");
+  const command = poll().command;
+  state.system_enabled = false;
+  assert.equal(ack(command).status, "applied");
+  assert.equal(submit(stop).command.status, "applied");
 });
 
 test("Offline, reboot, reconnection and revoked sessions discard queued commands", () => {
@@ -337,4 +365,27 @@ test("an old never-accepted request cannot get a fresh deadline after BUSY", () 
   poll();
   assert.equal(submit(entry).error, "BAD_COMMAND_ID");
   assert.equal(poll().command, null);
+});
+
+
+test("STOP retains priority when a burst fills the command journal without replaying retired IDs", () => {
+  const {app, enable, advance, poll, request, state, submit, ack} = scenario();
+  enable(); poll();
+  let first;
+  for (let i=0;i<30;i++) {
+    const stop=request("system_enabled",false);
+    first ??= stop;
+    assert.equal(submit(stop).command?.status,"queued");
+    const command=poll().command;
+    assert.equal(command.command_id,stop.command_id);
+    state.system_enabled=false;
+    assert.equal(ack(command).status,"applied");
+    assert.ok(app.props.get("EEEM12_COMMANDS_V1").length<9000);
+    advance(500);poll();
+  }
+  const ledger=JSON.parse(app.props.get("EEEM12_COMMANDS_V1"));
+  assert.ok(ledger.retired_stop_ids.includes(first.command_id));
+  assert.equal(submit(first).error,"STOP_PRIORITY");
+  assert.equal(poll().command,null);
+  assert.equal(ledger.count,0);
 });

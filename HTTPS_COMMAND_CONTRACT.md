@@ -36,7 +36,7 @@ The current site firmware returns specific interlock and readiness codes. The re
 ## Request, delivery และ ACK
 
 1. **`device-command-poll`** ส่ง `device_token`, `boot_id`, `connection_id`, `timestamp_ms`, `poll_seq` และ `state` ทุกประมาณ 20 วินาที `boot_id` ต้องตรงกับ Telemetry ใช้ `connection_id` ใหม่เมื่อ reboot, Wi-Fi หลุด, HTTP poll ล้มเหลว หรือช่วงห่าง heartbeat ถึง 28 วินาที `poll_seq` เป็น integer ที่เพิ่มขึ้นใน connection เดียว timestamp ใช้ Unix UTC milliseconds จาก SNTP Server คืน `{ok, server_time_ms, poll_seq, command}` โดย `command` เป็น `null` เมื่อไม่มีคำสั่ง การกลับมา poll ครั้งแรกหลังขาด heartbeat ใช้สร้าง presence รอบใหม่และทิ้งคำสั่งเดิม
-2. **`command-submit`** ส่ง `session_token`, `command_id`, `boot_id`, `connection_id`, `field`, `value`, `expected` ID รูปแบบ `13-digit-server-epoch-ms` ตามด้วย `-` และ hex สุ่ม 32 ตัว ใช้เวลาที่ประมาณจาก `latest.server_time_ms` ID ซ้ำกับ payload เดิมคืนสถานะเดิม ถ้าข้อมูลต่างกันได้ `COMMAND_CONFLICT` ระบบรับทีละคำสั่งและจำกัด 60 คำสั่งต่อรอบ 24 ชั่วโมง
+2. **`command-submit`** ส่ง `session_token`, `command_id`, `boot_id`, `connection_id`, `field`, `value`, `expected` ID รูปแบบ `13-digit-server-epoch-ms` ตามด้วย `-` และ hex สุ่ม 32 ตัว ใช้เวลาที่ประมาณจาก `latest.server_time_ms` ID ซ้ำกับ payload เดิมคืนสถานะเดิม ถ้าข้อมูลต่างกันได้ `COMMAND_CONFLICT` ระบบรับคำสั่งที่รอผลทีละรายการ จำกัดคำสั่งทั่วไป 180 รายการต่อรอบ 24 ชั่วโมง และไม่หักโควตาคำสั่งทั่วไปเมื่อรับ System STOP ที่ผ่าน Authentication และ Control Link ตรวจสอบ STOP เก่าที่ถูกนำออกจาก journal ด้วย ID เดิม เมื่อ journal เต็มจะคืนพื้นที่ของผลลัพธ์ที่พ้นช่วง replay 100 วินาทีก่อน โดยเก็บผลย้อนหลังสูงสุด 5 นาทีตามพื้นที่ที่มี หาก STOP ต้องใช้พื้นที่เพิ่มเติม จะนำเฉพาะผลลัพธ์ที่สิ้นสุดแล้วออกพร้อมป้องกันการ replay
 3. **Delivery** Server อนุญาตให้ ESP32 เห็นแต่ละคำสั่งหนึ่งครั้ง โดยบันทึก `dispatched` ก่อนคืน `{command_id, boot_id, connection_id, field, value, expected, execute_before_ms, ack_deadline_ms}` คำสั่งหมดอายุในคิวที่ 25 วินาที เริ่มได้ก่อน `execute_before_ms` เท่านั้น ซึ่งไม่เกิน 8 วินาทีจากการส่งมอบและไม่เกินเวลาหมดอายุของคิว หาก response หาย ระบบจะไม่ส่งคำสั่งเดิมอีก
 4. **`device-command-ack`** ส่ง `device_token`, `boot_id`, `connection_id`, `command_id`, `status` (`applied` หรือ `rejected`), `executed_at_ms` (เวลาที่ controller ตัดสินใจ), `timestamp_ms` (เวลาของ state ใน ACK) และ `state` ACK ต้องถึง Server ก่อน `ack_deadline_ms` ซึ่งอยู่หลังเวลาหมดอายุของคิว 15 วินาที `applied` ต้องมี field ตรงกับคำสั่ง ACK ซ้ำที่เหมือนเดิมได้รับการตอบรับเดิม ส่วน ACK ต่าง payload ได้ `COMMAND_CONFLICT`
 5. **`command-status`** ส่ง `session_token` และ `command_id` Response `{ok, command}` มี `command_id`, `status`, `expires_at_ms`, `ack_deadline_ms` และ `reason` เมื่อมี หรือ `command: null` ถ้าไม่พบหรือไม่ใช่คำสั่งของ session นั้น Browser ตรวจสถานะทุกประมาณ 2 วินาทีเฉพาะขณะรอ และหยุดใน 42 วินาที Browser ไม่ส่งคำสั่งใหม่เองเมื่อ Submit response หายหรือเกิด Timeout
@@ -69,24 +69,21 @@ Branch นี้มี transport, controller mailbox และตัวสร้
 | `field` | จุดอ้างอิงใน control loop |
 | --- | --- |
 | `system_enabled` | V12 และ `applyStartStop` ซึ่งเรียก gate ของแต่ละ origin และอัปเดต Blynk ด้วย `setConfirmedStartStopState` |
-| `mode_auto` | V13 และ handler ที่ตั้งโหมด รีเซ็ต PID เมื่อเข้า Auto และใช้ลำดับ Manual เดิม |
+| `mode_auto` | V13 คง V12 และ V21 รีเซ็ต V20 เป็น OFF เมื่อเปลี่ยนโหมด Auto รับช่วงควบคุม Pump เมื่อได้รับอนุญาต และ Manual ต้องรอ V20 ON ใหม่ |
 | `vfd_manual` | V20 ผ่านเงื่อนไข Manual และ system enabled ของ handler เดิม |
-| `freq_select` | V21 ใช้ `true` สำหรับ 50 Hz และ `false` สำหรับ 60 Hz ส่วนการนำค่าที่ตั้งไปใช้กับ VFD อยู่ใน logic เดิม |
+| `freq_select` | V21 ใช้ `true` สำหรับ 50 Hz และ `false` สำหรับ 60 Hz เปลี่ยนค่าที่เลือกได้เฉพาะ Manual ส่วน Auto ใช้ DO Min/Max และ Hold Time 30 วินาที |
 | `do_min` / `do_max` | V23 / V24 ใช้ handler ตรวจค่าคู่ปัจจุบันและการบันทึก config เดิม |
 
 ## Google Free Tier
 
-ประมาณการสำหรับ ESP32 หนึ่งเครื่อง ใช้หนึ่งหน้าต่างเว็บที่มองเห็นตลอดวัน เปิด login/alarms และคำสั่งภายในงบด้านล่างตามจำนวนจริง Google นับ Properties reads/writes 50,000 ต่อวันสำหรับบัญชีทั่วไป [Google Apps Script Quotas](https://developers.google.com/apps-script/guides/services/quotas)
+แบบจำลอง Apps Script VM สำหรับ ESP32 หนึ่งเครื่องและ Browser หนึ่งหน้าต่างเปิดตลอด 24 ชั่วโมง Telemetry ทุก 60 วินาที Browser อ่าน latest ทุก 20 วินาที และอ่านประวัติ/Alarm ทุก 120 วินาที รวม retry และ cache eviction แล้ว Google จำกัด Properties reads/writes 50,000 ต่อวันและ 9 KB ต่อ property สำหรับบัญชีทั่วไป [Google Apps Script Quotas](https://developers.google.com/apps-script/guides/services/quotas)
 
-| รายการ | Properties operations ต่อวัน |
-| --- | ---: |
-| Telemetry ทุก 60 วินาที + latest/history/alarm reads หนึ่งหน้าต่าง ตามงบเดิม | 20,160 |
-| ESP32 command poll ทุก 20 วินาที 4,320 calls × 3 reads | 12,960 |
-| เผื่อ 60 คำสั่ง × 60 operations ต่อรายการ รวม Submit, Dispatch, ACK และ retry, Status ประมาณทุก 2 วินาที และอ่าน latest หลังผล | 3,600 |
-| **รวมหนึ่งหน้าต่าง** | **36,720 (73.44%)** |
-| **ถ้าสองหน้าต่างเปิดตลอดวัน** | **51,120 (102.24%)** |
+| Workload | Properties operations ต่อวัน | สัดส่วนโควตา |
+| --- | ---: | ---: |
+| 60 คำสั่งทั่วไป + 2 STOP | 34,394 | 68.79% |
+| 180 คำสั่งทั่วไป + 4 STOP | 42,999 | 86.00% |
 
-ใช้หนึ่งหน้าต่างต่อเนื่องเพื่อเหลืองบให้ Login, alarm writes, การเปลี่ยนช่วงกราฟ, retention และงานอื่นของบัญชีเดียวกัน ค่าใช้จริงของการรันบน Google ครบ 24 ชั่วโมงยัง **NOT TESTED** การรับคำสั่งและ ACK ไม่เปิด Spreadsheet และไม่ใช้ `UrlFetchApp` ทดสอบด้วย Apps Script VM ว่า idle poll 4,320 ครั้งใช้ 12,960 Properties reads และไม่เขียน Properties หรือเปิด Spreadsheet
+Command poll ใช้ช่วง 12/8/6 วินาทีตามสภาพ link และ backlog เพื่อรักษาโควตา ขนาด journal มีพื้นที่สำรองสำหรับ ACK และ STOP และไม่เปลี่ยนการตรวจสอบ session, expiry หรือ credential ค่าใช้จริงบน Google 24 ชั่วโมงและการทำงานของระบบอื่นด้วยบัญชีเดียวกันยัง NOT TESTED โควตาของ Google ที่หมดจริงต้องแสดง `QUOTA_EXHAUSTED` และต้องมีการหยุดเครื่องที่หน้างานโดยไม่ขึ้นกับ Cloud
 
 ## ผล Verification ของ Branch
 

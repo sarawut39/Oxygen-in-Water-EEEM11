@@ -1,7 +1,7 @@
 import "./style.css";
 import { loadConfig, type Config } from "./config.ts";
 import { addLivePoint, clearChart, drawChart, el, onLimitSliderChange, onRangeChange, range, render, setHistory } from "./dashboard-view.ts";
-import { HistoryApi, sessionError, type CommandResult, type HistoryAlarm, type Session } from "./history-api.ts";
+import { HistoryApi, sessionError, type CommandResult, type HistoryAlarm, type AlarmStatus, type Session } from "./history-api.ts";
 import { submitAfterBusy } from "./busy-retry.ts";
 import { DeviceState, controlRejection, epoch, isObject, pollIntervalMs, sameControlValue, type ControlField } from "./protocol.ts";
 
@@ -19,6 +19,7 @@ type DashboardSession = {
   nextPoll: number;
   refreshAfter: number;
   alarms: HistoryAlarm[];
+  currentAlarms: AlarmStatus[];
   commandPending?: { field: ControlField; value: boolean | number; cancel: AbortController };
   commandRefreshRequired?: boolean;
   commandMessage?: string;
@@ -54,9 +55,13 @@ function updateDashboard() {
   if (!session) return;
   const view = session.device.view(performance.now());
   renderControlStatus(session, view.status);
-  // A press remains actionable when the device is offline or a command is already in flight.
-  for (const control of controlInputs) control.disabled = false;
-  render(session.device.display(view.reading));
+  const confirmed = session.device.display(view.reading);
+  const manualDisabled = confirmed?.mode_auto === true || session.commandPending?.field === "mode_auto" ||
+    (!!session.commandRefreshRequired && !session.commandPending);
+  for (const control of controlInputs) {
+    control.disabled = (control.id === "manual" || control.id === "hz") && manualDisabled;
+  }
+  render(confirmed);
   el("clock").textContent = time.format(Date.now()) + " ICT";
 }
 
@@ -79,20 +84,26 @@ function renderControlStatus(session: DashboardSession, connection: ReturnType<D
 
 function renderAlarms() {
   const session = active;
-  const boot = session?.device.view(performance.now()).reading?.boot_id;
-  const current = new Map<string, HistoryAlarm>();
-  for (const alarm of session?.alarms ?? []) {
-    if (alarm.boot_id !== boot) continue;
+  const now = performance.now();
+  const view = session?.device.view(now);
+  const boot = !session?.readFailed && view?.status === "live" ? view.reading.boot_id : undefined;
+  const current = new Map<string, AlarmStatus>();
+  for (const alarm of session?.currentAlarms ?? []) {
+    if (alarm.boot_id !== boot || alarm.alarm_code === "SYSTEM_ALARM") continue;
     const previous = current.get(alarm.alarm_code);
     if (!previous || alarm.timestamp_ms > previous.timestamp_ms) current.set(alarm.alarm_code, alarm);
   }
-  const count = [...current.values()].filter((alarm) => alarm.active).length;
-  el("active-alarms").textContent = count ? "(" + count + " active)" : "";
+  const count = [...current.values()].filter(alarm => alarm.active).length;
+  const blocking = !!boot && session?.device.controls(now)?.state.alarm_active === true;
+  el("active-alarms").textContent = count ? "(" + count + " active)" : blocking ? "(Safety alarm active)" : "";
   if (!details.open) return;
   el("alarm-list").replaceChildren(...(session?.alarms ?? []).map((alarm) => {
     const row = document.createElement("li");
-    row.textContent = time.format(alarm.timestamp_ms) + " ICT · " + alarm.alarm_code +
-      " · " + (alarm.active ? "Active" : "Cleared") + " · " + alarm.message;
+    const latest = current.get(alarm.alarm_code);
+    const isActive = alarm.active && latest?.active && latest.boot_id === alarm.boot_id &&
+      latest.timestamp_ms === alarm.timestamp_ms;
+    row.textContent = time.format(alarm.timestamp_ms) + " ICT ? " + alarm.alarm_code +
+      " ? " + (alarm.active ? isActive ? "Active" : "Triggered" : "Cleared") + " ? " + alarm.message;
     return row;
   }));
 }
@@ -133,7 +144,7 @@ const rejectedCommands: Record<string, string> = {
   DEVICE_OFFLINE: "Command blocked: ESP32 control link unavailable",
   CONTROL_DISABLED: "Command blocked: server control disabled",
   COMMAND_BUSY: "Another command is pending",
-  COMMAND_LIMIT: "Command limit reached",
+  COMMAND_LIMIT: "Command limit reached. System STOP remains available",
   QUOTA_EXHAUSTED: "Google service quota exhausted. ESP32 control is temporarily unavailable",
   STOP_PRIORITY: "Command cancelled by a newer STOP",
   BAD_COMMAND: "Command rejected: invalid setting",
@@ -151,7 +162,7 @@ const rejectedCommands: Record<string, string> = {
   WIFI_DISCONNECTED: "Command rejected by ESP32: Wi-Fi fault",
   SENSOR_NOT_READY: "Command rejected by ESP32: safety sensor readings are not ready",
   POWER_NOT_READY: "Command rejected by ESP32: power measurements are not ready",
-  MODE_REQUIRED: "Command rejected by ESP32: VFD Manual requires MANUAL mode",
+  MODE_REQUIRED: "Manual RUN and frequency selection require MANUAL mode",
   SYSTEM_STOPPED: "Command rejected by ESP32: the system is OFF",
   INVALID_STATE: "Command rejected: the current ESP32 state does not allow this change",
   INVALID_VALUE: "Invalid value: enter a number from 0 to 20 mg/L for a DO limit",
@@ -180,6 +191,9 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
   if (!shown) { tell("ESP32 is not ready. Command was not sent"); return; }
   const previous = session.commandPending;
   const startPending = previous?.field === "system_enabled" && previous.value === true;
+  if ((field === "vfd_manual" || field === "freq_select") && (link?.state.mode_auto ?? shown.mode_auto)) {
+    tell(rejectedCommands.MODE_REQUIRED); return;
+  }
   const expected = link?.state[field] ?? shown[field];
   const value = field === "system_enabled" && startPending ? false : select(expected);
   const stop = field === "system_enabled" && value === false;
@@ -193,6 +207,10 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
   previous?.cancel.abort();
   const pendingCommand = { field, value, cancel: new AbortController() };
   session.commandPending = pendingCommand;
+  if (field === "mode_auto") {
+    el<HTMLButtonElement>("manual").disabled = true;
+    el<HTMLButtonElement>("hz").disabled = true;
+  }
   session.historyRequest?.abort();
   session.alarmRequest?.abort();
   session.commandMessage = stop ? "STOP pending • Waiting for ESP32 acknowledgement" : "Pending • Waiting for ESP32 acknowledgement";
@@ -335,10 +353,11 @@ async function loadAlarms() {
   session.alarmRequest = request;
   const signal = AbortSignal.any([request.signal, session.lifetime.signal]);
   try {
-    const alarms = await session.api.alarms(session.credentials.token, signal);
+    const result = await session.api.alarms(session.credentials.token, signal);
     if (signal.aborted || active !== session) return;
-    session.alarms = alarms;
-    el("alarm-status").textContent = alarms.length ? "" : "No alarms in the last 30 days";
+    session.alarms = result.alarms;
+    session.currentAlarms = result.current;
+    el("alarm-status").textContent = result.alarms.length ? "" : "No alarms in the last 30 days";
     renderAlarms();
   } catch (error) {
     if (!signal.aborted && active === session && !sessionInvalid(error, session)) {
@@ -425,7 +444,7 @@ el<HTMLFormElement>("access-login").onsubmit = async (event) => {
     }
     active = {
       api, credentials, deviceId: settings.deviceId, device: new DeviceState(), lifetime: new AbortController(),
-      readFailed: false, nextPoll: pollIntervalMs, refreshAfter: performance.now() + 60_000, alarms: [],
+      readFailed: false, nextPoll: pollIntervalMs, refreshAfter: performance.now() + 60_000, alarms: [], currentAlarms: [],
     };
     el("login").hidden = true;
     el("dashboard").hidden = false;

@@ -300,3 +300,25 @@ test("authenticated display reads need no command lock after session cache is wa
     assert.ok(app.post({action:"alarms", session_token}).ok);
   } finally { lock.releaseLock(); }
 });
+
+
+test("alarm summary retains unresolved alarms beyond the history page and ignores legacy activations", () => {
+  const app=runtime();
+  app.context.setupEEEM12();
+  const sheet=app.sheets.get("Alarm_History").rows;
+  sheet.push([when-1000,deviceId,"old-boot","old-alarm","PRESSURE_LOW","Past boot",true]);
+  sheet.push([when-999,deviceId,"new-boot","legacy","SYSTEM_ALARM","Legacy activation",true]);
+  sheet.push([when-998,deviceId,"new-boot","do-high","DO_HIGH","High DO",true]);
+  for(let i=0;i<110;i++) sheet.push([when-800+i,deviceId,"new-boot",`pressure-${i}`,"PRESSURE_LOW","Pressure",i%2===0]);
+  // Same timestamp: later appended clear event is authoritative.
+  sheet.push([when-1,deviceId,"new-boot","disconnect-on","SENSOR_DISCONNECTED","Disconnected",true]);
+  sheet.push([when-1,deviceId,"new-boot","disconnect-off","SENSOR_DISCONNECTED","Recovered",false]);
+  const {session_token}=app.login();
+  const result=app.post({action:"alarms",session_token});
+  assert.equal(result.alarms.length,100);
+  assert.ok(!result.alarms.some(a=>a.alarm_code==="DO_HIGH"));
+  assert.deepEqual(result.current_alarms.filter(a=>a.active).map(a=>a.alarm_code),["DO_HIGH"]);
+  assert.equal(result.current_alarms.find(a=>a.alarm_code==="SENSOR_DISCONNECTED").active,false);
+  assert.ok(result.current_alarms.every(a=>a.boot_id==="new-boot"));
+  assert.ok(!result.current_alarms.some(a=>a.alarm_code==="SYSTEM_ALARM"));
+});

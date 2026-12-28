@@ -40,7 +40,10 @@ test("browser validates configuration but defers all operational permissives to 
     for (const mode_auto of [true, false]) {
       for (const alarm_active of [true, false]) {
         const state = { ...telemetry(when, { do_mg_l, mode_auto }), alarm_active };
-        for (const [field, value] of valid) assert.equal(controlRejection(field, value, state), null);
+        for (const [field, value] of valid) {
+          const expected = mode_auto && (field === "vfd_manual" || field === "freq_select") ? "MODE_REQUIRED" : null;
+          assert.equal(controlRejection(field, value, state), expected);
+        }
       }
     }
   }

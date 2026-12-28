@@ -143,3 +143,17 @@ Hardware Acceptance ต้องยืนยันค่าจริงและ
 ### ย้อนกลับ
 
 ปิด `COMMAND_CONTROL_ENABLED` ก่อนหากเคยเปิดไว้ คืน Apps Script deployment เดิมไปยัง Version 4 และตรวจ `/exec` เดิม สำหรับ Pages ใช้ Web tree ของ `a1d98e5eec0f1bf17768a5afa8647d78d6540f6e` ผ่าน rollback commit บน `main` ตรวจ CI และให้เจ้าของ dispatch Pages อีกครั้งหลังอนุมัติ [Web baseline](https://github.com/sarawut39/Oxygen-in-Water-EEEM12/commit/a1d98e5eec0f1bf17768a5afa8647d78d6540f6e)
+
+
+## 2026-12-28 — EEEM11 Control V2 Production Candidate (ยังไม่ Deploy)
+
+Production source ที่ Repository `sarawut39/Oxygen-in-Water-EEEM11` บนเครื่องได้รับการปรับให้รองรับ Relay Active LOW, START 5,000 ms, STOP พร้อมกัน, V12/V21 คงค่า และ V20 reset เมื่อเปลี่ยนโหมด ใช้เซนเซอร์จริงและ Production binding เดิม ไม่มีข้อมูลจำลอง Build Environment `esp32dev-https-control` คง Safety Acceptance Gate เดิมไว้
+
+- Firmware Native SIL Production 38/38 และ Bench 7/7 PASS; Website Unit/API 59/59 และ Browser 34/34 PASS; Native Command Contract SIL PASS
+- Google Apps Script Candidate จำกัดคำสั่งทั่วไป 180 ครั้ง/24 ชั่วโมงและสงวน System STOP โดยรักษา Authentication, ACK, replay protection และ retention 30 วัน แบบจำลอง 184 คำสั่ง, Browser เปิดตลอดวัน ใช้ 42,999 จาก 50,000 Properties operations; Google Production revision ใหม่ยังไม่ได้ Deploy และวัดโควตาจริง 24 ชั่วโมง
+- Alarm บันทึกทั้ง Active/Cleared แยกรหัสต่อชนิด; ตารางย้อนหลังและสถานะปัจจุบันแยกกัน; ไม่แก้ประวัติเดิมใน Google Sheets
+- Firmware Candidate: `D:\EEEM12_FINAL_BIN\EEEM11_PRODUCTION_FIRMWARE\.pio\build-production-v2\esp32dev-https-control\firmware.bin`
+- SHA-256 `5849BF768DA3CB922871B874B9E7170A91A7C3C4C8F73AD4790564C603B6DF4C` ขนาด 1,179,552 bytes, image checksum และ validation hash ถูกต้อง
+- ตรวจ private binary ว่าใช้ Production API เดิมและ Google token ตรงกับ ZIP ก่อนหน้า มี Wi-Fi/Blynk จาก ConfigSecrets.h ปัจจุบันโดยไม่เปลี่ยนค่า (ค่าปัจจุบันไม่พบแบบ exact-string ใน ZIP ก่อนหน้า) ไม่มี TEST URL/token หรือ Simulation marker
+- Hardware Verification: NOT TESTED. ต้องยืนยัน Relay input 3.3V, NO/NC, GPIO ระหว่าง Boot/Reset, VFD RUN/Frequency, Safe STOP และเงื่อนไขแรงดันขั้นต่ำ/Water Hammer ก่อนอนุมัติใช้กับเครื่องจริง
+- ใช้ `google-apps-script/Code.gs` และ `google-apps-script/Commands.gs` จาก Repository เดิมอัปเดต Apps Script Production เดิมเมื่อเจ้าของอนุมัติ คง `PasswordKdf.gs`, Script Properties และ Deployment URL จากนั้นจึงอนุมัติเผยแพร่ GitHub Pages เดิม ไม่มีการ Flash, Commit, Push หรือ Deploy อัตโนมัติ

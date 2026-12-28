@@ -8,7 +8,8 @@ const contract = JSON.parse(readFileSync(new URL("../https-command-contract-v1.j
 const link = { boot_id: "bench-quota-boot", connection_id: "bench-quota-link" };
 const auth = { ...link, device_id: deviceId, command_protocol_version: 1, device_token: fakeDeviceToken() };
 
-test("24h workload including retry, cache eviction, 62 commands and 20s Browser refresh meets 35k", () => {
+for (const [normal, stops, spacing, limit] of [[60, 2, 1300000, 35000], [180, 4, 450000, 45000]]) {
+ test(`24h workload including retry, cache eviction, ${normal + stops} commands and 20s Browser refresh meets ${limit}`, () => {
   let elapsed = 0;
   const app = runtime({clock: () => when + elapsed});
   app.context.setupEEEM12();
@@ -47,8 +48,8 @@ test("24h workload including retry, cache eviction, 62 commands and 20s Browser 
       assert.equal(app.post({action: "alarms", session_token}).ok, true);
     }
     if (elapsed < nextPoll) continue;
-    if (commands < 62 && elapsed >= 16000 + commands * 1300000) {
-      const field = commands < 60 ? "mode_auto" : "system_enabled";
+    if (commands < normal + stops && elapsed >= 16000 + commands * spacing) {
+      const field = commands < normal ? "mode_auto" : "system_enabled";
       const value = field === "mode_auto" ? !state[field] : false;
       const request = {...link, device_id: deviceId, command_protocol_version: 1, session_token,
         action: "command-submit", command_id: (when + elapsed) + "-" + String(commands).padStart(32,"0"),
@@ -84,11 +85,12 @@ test("24h workload including retry, cache eviction, 62 commands and 20s Browser 
   }
   const properties = app.metrics.reads + app.metrics.writes;
   console.info("BENCH DAY", JSON.stringify({commands, warmPolls, coldPolls, activePolls, ...app.metrics, properties}));
-  assert.equal(commands, 62);
+  assert.equal(commands, normal + stops);
   assert.ok(activePolls > 0);
   assert.ok(warmPolls > coldPolls && coldPolls > 0);
-  assert.ok(properties <= 35000, `${properties} Properties operations`);
+  assert.ok(properties <= limit, `${properties} Properties operations`);
 });
+}
 
 test("a depleted Properties quota fails command and telemetry closed then recovers without replay", () => {
   let now = when;

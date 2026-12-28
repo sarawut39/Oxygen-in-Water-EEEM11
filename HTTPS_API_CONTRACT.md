@@ -22,7 +22,7 @@ GitHub Pages อ่านข้อมูลจาก Apps Script โดยตร
 | `logout` | `session_token` | เพิกถอน session และคืน `ok=true` |
 | `latest` | `session_token` | `server_time_ms`, `received_at_ms`, `reading` |
 | `history` | `session_token`, `seconds` | `end_ms` และ `points: [{time, value}]` สูงสุด 480 จุด |
-| `alarms` | `session_token` | `alarms` ล่าสุดในช่วง 30 วัน สูงสุด 100 รายการ |
+| `alarms` | `session_token` | `alarms` ล่าสุดในช่วง 30 วัน สูงสุด 100 รายการ และ `current_alarms` สถานะล่าสุดรายชนิดของ boot ล่าสุด (ไม่รวม SYSTEM_ALARM แบบเดิม) สำหรับแสดงสถานะปัจจุบันแยกจากประวัติ |
 | `device-telemetry` | `device_token`, `record_id`, `data` | `ok=true` และ `record_id` เดิม |
 | `device-alarm` | `device_token`, `record_id`, `data` | `ok=true` และ `record_id` เดิม |
 

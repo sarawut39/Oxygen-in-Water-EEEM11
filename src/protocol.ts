@@ -152,9 +152,9 @@ export function sameControlValue(a: unknown, b: unknown) {
 }
 
 export function controlRejection(field: ControlField, value: boolean | number, state: ControlState) {
-  // The controller decides operational permissives using its current safety inputs.
-  // Only validate requested configuration values here.
+  // AUTO owns frequency and RUN; actual equipment safety remains the controller's responsibility.
   if (field === "freq_select" && value !== 50 && value !== 60) return "INVALID_VALUE";
+  if ((field === "vfd_manual" || field === "freq_select") && state.mode_auto) return "MODE_REQUIRED";
   if (field === "do_min" || field === "do_max") {
     if (!limit(value)) return "INVALID_VALUE";
     if (field === "do_min" ? value >= state.do_max : value <= state.do_min) return "THRESHOLD_CHANGED";
