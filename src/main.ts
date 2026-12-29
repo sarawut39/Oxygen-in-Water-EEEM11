@@ -55,9 +55,10 @@ function clearLoginInput() {
 function updateDashboard() {
   const session = active;
   if (!session) return;
-  const view = session.device.view(performance.now());
+  const now = performance.now();
+  const view = session.device.view(now);
   renderControlStatus(session, view.status);
-  const confirmed = session.device.display(view.reading);
+  const confirmed = session.device.display(view.reading, now);
   const manualDisabled = confirmed?.mode_auto === true || session.commandPending?.field === "mode_auto" ||
     (!!session.commandRefreshRequired && !session.commandPending);
   for (const control of controlInputs) {
@@ -68,14 +69,16 @@ function updateDashboard() {
 }
 
 function renderControlStatus(session: DashboardSession, connection: ReturnType<DeviceState["view"]>["status"]) {
-  const enabled = !session.readFailed && !!session.device.controls(performance.now()) && !session.commandPending &&
+  const control = session.device.controls(performance.now());
+  const enabled = !session.readFailed && !!control && !session.commandPending &&
     !session.commandRefreshRequired && !document.hidden;
   const status = el("status");
   status.dataset.state = connection;
   status.dataset.pending = session.commandPending ? session.commandPending.field : "";
   status.textContent = {
     checking: session.readFailed ? "Offline • HTTPS connection unavailable" : "Waiting for ESP32 telemetry",
-    offline: session.readFailed ? "Offline • HTTPS connection unavailable" : "Offline • ESP32 has stopped reporting",
+    offline: session.readFailed ? "Offline • HTTPS connection unavailable" : control
+      ? "Stale data • Waiting for fresh ESP32 telemetry" : "Offline • ESP32 has stopped reporting",
     stale: "Stale data • Waiting for fresh ESP32 telemetry",
     live: "Live • ESP32 telemetry",
   }[connection] + (session.readFailed && (connection === "live" || connection === "stale")
@@ -88,7 +91,8 @@ function renderAlarms() {
   const session = active;
   const now = performance.now();
   const view = session?.device.view(now);
-  const boot = !session?.readFailed && view?.status === "live" ? view.reading.boot_id : undefined;
+  const boot = !session?.readFailed ? (view?.status === "live" ? view.reading.boot_id :
+    session?.device.controls(now)?.boot_id) : undefined;
   const current = new Map<string, AlarmStatus>();
   for (const alarm of session?.currentAlarms ?? []) {
     if (alarm.boot_id !== boot || alarm.alarm_code === "SYSTEM_ALARM") continue;
@@ -96,8 +100,8 @@ function renderAlarms() {
     if (!previous || alarm.timestamp_ms > previous.timestamp_ms) current.set(alarm.alarm_code, alarm);
   }
   const count = [...current.values()].filter(alarm => alarm.active).length;
-  const blocking = !!boot && session?.device.controls(now)?.state.alarm_active === true;
-  el("active-alarms").textContent = count ? "(" + count + " active)" : blocking ? "(Safety alarm active)" : "";
+  const reportedAlarm = !!boot && session?.device.controls(now)?.state.alarm_active === true;
+  el("active-alarms").textContent = count ? "(" + count + " active)" : reportedAlarm ? "(Alarm active)" : "";
   if (!details.open) return;
   el("alarm-list").replaceChildren(...(session?.alarms ?? []).map((alarm) => {
     const row = document.createElement("li");
@@ -190,7 +194,7 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
   if (session.networkOffline || document.hidden) { tell("ESP32 control link unavailable. Command was not sent"); return; }
   if (pressed < (session.quotaBlockedUntil ?? 0)) { tell(rejectedCommands.QUOTA_EXHAUSTED); return; }
   let link = session.readFailed || session.commandRefreshRequired ? null : session.device.controls(pressed);
-  const shown = session.device.display(session.device.view(pressed).reading);
+  const shown = session.device.display(session.device.view(pressed).reading, pressed);
   const previous = session.commandPending;
   if (!shown) {
     // An unknown displayed value cannot define a safe toggle intent. Refresh only.

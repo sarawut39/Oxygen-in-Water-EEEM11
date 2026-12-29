@@ -14,8 +14,8 @@ export type Reading = {
   freq_select: 50 | 60; do_min: number; do_max: number;
 } & Record<(typeof sensors)[number], number | null> & Record<(typeof switches)[number], boolean>;
 
-// alarm_active reports controller alarm state (safety-blocking conditions on current firmware).
-// It is informational for command delivery.
+// alarm_active reports controller alarms, including monitoring notifications.
+// The ESP32 evaluates the specific motion permissives and returns its own ACK.
 export type ControlState = Pick<Reading, "system_enabled" | "mode_auto" | "vfd_manual" | "motor_running" |
   "valve_open" | "freq_select" | "do_min" | "do_max"> & { alarm_active: boolean };
 export type ControlField = Exclude<keyof ControlState, "motor_running" | "valve_open" | "alarm_active">;
@@ -125,7 +125,8 @@ export class DeviceState {
   }
 
   controls(now: number) {
-    if (!this.sample?.reading || !this.sample.control || this.view(now).status !== "live") return null;
+    // Sensor telemetry and the authenticated controller heartbeat have independent lifetimes.
+    if (this.online !== true || !this.sample?.reading || !this.sample.control) return null;
     const serverTime = this.sample.serverTime + Math.max(0, now - this.observedAt);
     const link = this.sample.control;
     if (serverTime + this.responseLatencyMs + 1_500 >= link.valid_until_ms) return null;
@@ -139,7 +140,12 @@ export class DeviceState {
     return fields.some((key) => !sameControlValue(reading[key], link.state[key]));
   }
 
-  display(reading: Reading | null) {
+  display(reading: Reading | null, now?: number) {
+    if (!reading && now !== undefined) {
+      const control = this.controls(now);
+      // Display only the confirmed controller fields when sensor history is stale.
+      return control ? { ...control.state, boot_id: control.boot_id } : null;
+    }
     const confirmed = this.confirmedControl;
     return reading && confirmed && confirmed.boot_id === reading.boot_id &&
       confirmed.state_at_ms >= reading.timestamp_ms ? { ...reading, ...confirmed.state } : reading;

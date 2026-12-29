@@ -677,17 +677,22 @@ for (const currentFirmware of [true, false]) {
 
 for (const [alarm, doValue, runRejection] of [
   ["SENSOR_DISCONNECT", null, "SENSOR_DISCONNECTED"],
+  ["ALL_SENSOR_ERRORS", null, "SENSOR_DISCONNECTED"],
   ["DO_HIGH", 9, "ALARM_ACTIVE"], // Older ESP32 firmware reports the aggregate alarm.
   ["DO_LOW", 2.5, "DO_SAFETY_LOW"],
 ]) {
   test(`all six controls reach the controller during ${alarm}, with authoritative ACK and STOP`, { timeout: 50000 }, async () => {
     await scenario(async ({ page, app, login, now, advance, calls }) => {
-      const reading = telemetry(now(), { do_mg_l: doValue, system_enabled: true, mode_auto: false, vfd_manual: true });
+      const unavailable = alarm === "ALL_SENSOR_ERRORS" ? {
+        ph: null, temperature_c: null, pressure_bar: null, voltage_v: null,
+        current_a: null, power_w: null, energy_kwh: null, line_frequency_hz: null, power_factor: null,
+      } : {};
+      const reading = telemetry(now(), { ...unavailable, do_mg_l: doValue, system_enabled: true, mode_auto: false, vfd_manual: true });
       const state = { ...reading, alarm_active: true };
       assert.equal(app.sensor("safety-sample", reading).ok, true);
       assert.equal(app.post({ action: "device-alarm", device_token: fakeDeviceToken(), record_id: "active-alarm",
         data: { protocol_version: 1, device_id: config.deviceId, boot_id: state.boot_id, timestamp_ms: now(),
-          alarm_code: alarm, message: alarm, active: true } }).ok, true);
+          alarm_code: alarm === "ALL_SENSOR_ERRORS" ? "SENSOR_DISCONNECTED" : alarm, message: alarm, active: true } }).ok, true);
       app.props.set("COMMAND_CONTROL_ENABLED", "true");
       const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
         boot_id: state.boot_id, connection_id: "safety-commands" };
@@ -746,6 +751,51 @@ for (const [alarm, doValue, runRejection] of [
     });
   });
 }
+
+test("V3 monitoring alarm and null DO never disable the six controls", { timeout: 50000 }, async () => {
+  await scenario(async ({ page, app, login, now, advance, calls }) => {
+    const reading = telemetry(now(), { do_mg_l: null, mode_auto: false, system_enabled: false, vfd_manual: false });
+    const state = { ...reading, alarm_active: true };
+    assert.equal(app.sensor("monitoring-fault", reading).ok, true);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "monitoring-fault-link" };
+    let seq = 0;
+    const poll = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    assert.equal(poll().ok, true);
+    await page.goto(pageUrl);
+    await login();
+    await expect(page.locator("#active-alarms")).toHaveText("(Alarm active)");
+    const cases = [
+      ["system", "system_enabled", true], ["manual", "vfd_manual", true],
+      ["hz", "freq_select", 60], ["limit-min", "do_min", 4.5], ["limit-max", "do_max", 8.5],
+      ["manual", "vfd_manual", false], ["system", "system_enabled", false],
+      ["mode", "mode_auto", true], ["mode", "mode_auto", false],
+    ];
+    for (const [id, field, value] of cases) {
+      const input = page.locator("#" + id);
+      await expect(input).toBeEnabled();
+      const pending = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit");
+      if (id.startsWith("limit-")) {
+        await input.fill(String(value));
+        await input.press("Enter");
+      } else await input.click();
+      assert.equal((await (await pending).json()).command.status, "queued");
+      const delivery = poll().command;
+      assert.equal(delivery.field, field);
+      assert.equal(delivery.value, value);
+      state[field] = value;
+      if (field === "system_enabled" && !value || field === "mode_auto") state.vfd_manual = false;
+      assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
+        status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
+      await expect(page.locator("#status")).toContainText("Command confirmed by ESP32");
+      await expect(page.locator("#active-alarms")).toHaveText("(Alarm active)");
+      assert.equal(poll().command, null);
+      advance(100);
+    }
+    assert.equal(calls.filter(action => action === "command-submit").length, cases.length);
+  });
+});
 
 test("manual system arming with a disconnected sensor accepts START, rejects VFD ON, and accepts STOP", async () => {
   await scenario(async ({ page, app, login, now, advance, calls }) => {
@@ -1357,4 +1407,66 @@ test("V3 observed 23725 ms heartbeat gap recovers when the second read crosses r
     }
     return server.post(request);
   }});
+});
+
+
+test("stale sensor telemetry with a fresh matching heartbeat keeps all mode-permitted controls usable", { timeout: 60000 }, async () => {
+  await scenario(async ({ page, app, login, now, advance, calls }) => {
+    const reading = telemetry(now(), { mode_auto: false, system_enabled: true, do_mg_l: null,
+      ph: null, temperature_c: null, pressure_bar: null, voltage_v: null, current_a: null,
+      power_w: null, energy_kwh: null, line_frequency_hz: null, power_factor: null });
+    assert.equal(app.sensor("late-sensor-history", reading).ok, true);
+    advance(161000);
+    const state = { ...reading, alarm_active: true };
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "sensor-history-late" };
+    let seq = 0;
+    const poll = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    assert.equal(poll().ok, true);
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#do")).toHaveValue("");
+    await expect(page.locator("#system")).toHaveText("ON");
+    await expect(page.locator("#active-alarms")).toHaveText("(Alarm active)");
+    const cases = [
+      ["manual", "vfd_manual", true, "OFF", "OFF", "SENSOR_DISCONNECTED"],
+      ["hz", "freq_select", 60, "50 Hz", "60 Hz"],
+      ["limit-min", "do_min", 4.5, "4", "4.5"],
+      ["limit-max", "do_max", 8.5, "8", "8.5"],
+      ["mode", "mode_auto", true, "Manual", "Auto"],
+      ["system", "system_enabled", false, "ON", "OFF"],
+      ["system", "system_enabled", true, "OFF", "OFF", "SENSOR_DISCONNECTED"],
+      ["mode", "mode_auto", false, "Auto", "Manual"],
+    ];
+    let count = 0;
+    for (const [id, field, value, previous, current, reason] of cases) {
+      await expect(page.locator("#status")).not.toContainText("Control link unavailable or busy");
+      const input = page.locator("#" + id), typed = id.startsWith("limit-");
+      await expect(input).toBeEnabled();
+      const pending = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit");
+      if (typed) { await input.fill(String(value)); await input.press("Enter"); }
+      else await input.click();
+      assert.equal((await (await pending).json()).command.status, "queued");
+      await expect(page.locator("#status")).toContainText("Waiting for ESP32 acknowledgement");
+      if (typed) await expect(input).toHaveValue(previous); else await expect(input).toHaveText(previous);
+      const delivery = poll().command;
+      assert.equal(delivery.field, field);
+      assert.equal(delivery.value, value);
+      if (!reason) state[field] = value;
+      const status = reason ? "rejected" : "applied";
+      assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
+        status, ...(reason ? { reason } : {}), timestamp_ms: now(), executed_at_ms: now(), state }).status, status);
+      await expect(page.locator("#status")).toContainText(reason ? "(" + reason + ")" : "Command confirmed by ESP32");
+      if (reason) await expect(page.locator("#status")).not.toContainText("Command confirmed by ESP32");
+      if (typed) await expect(input).toHaveValue(current); else await expect(input).toHaveText(current);
+      if (state.mode_auto) {
+        await expect(page.locator("#manual")).toBeDisabled();
+        await expect(page.locator("#hz")).toBeDisabled();
+      }
+      await expect(page.locator("#do")).toHaveValue("");
+      assert.equal(calls.filter(action => action === "command-submit").length, ++count);
+      assert.equal(poll().command, null);
+      advance(100);
+    }
+  });
 });

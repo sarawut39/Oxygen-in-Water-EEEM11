@@ -176,3 +176,47 @@ test("V3 reported maximum gap preserves the exact 28s lease and latency safety m
   assert.equal(device.controls(gap + 100).poll_seq, 174);
   assert.equal(device.controls(gap + 100 + 28000), null);
 });
+
+
+test("fresh authenticated control heartbeat remains usable while sensor telemetry is stale or offline", () => {
+  for (const age of [staleAfterMs + 1000, offlineAfterMs + 1000]) {
+    const device = new DeviceState();
+    const time = when + age;
+    const control = { boot_id: reading.boot_id, connection_id: "sensor-history-late", seen_at_ms: time,
+      valid_until_ms: time + 28000, state_at_ms: time, poll_seq: 9,
+      state: { ...reading, mode_auto: false, alarm_active: true } };
+    const latest = parseLatest({ server_time_ms: time, received_at_ms: when, reading, control }, deviceId);
+    device.accept(latest, age, 100);
+    assert.equal(device.view(age).reading, null, "stale sensor readings must remain hidden");
+    assert.equal(device.controls(age)?.connection_id, control.connection_id);
+    const shown = device.display(device.view(age).reading, age);
+    assert.equal(shown.boot_id, reading.boot_id);
+    assert.equal(shown.mode_auto, false);
+    assert.equal(shown.do_mg_l, undefined, "control feedback must not invent sensor readings");
+    assert.equal(device.controls(age + 28000), null, "heartbeat expiry is unchanged");
+    assert.equal(device.display(device.view(age + 28000).reading, age + 28000), null);
+  }
+});
+
+
+test("stale sensors do not bypass a mismatched boot, invalid connection or actual network loss", () => {
+  const time = when + offlineAfterMs + 1000;
+  const device = new DeviceState();
+  const control = { boot_id: reading.boot_id, connection_id: "current-link", seen_at_ms: time,
+    valid_until_ms: time + 28000, state_at_ms: time, poll_seq: 9,
+    state: { ...reading, mode_auto: false, alarm_active: true } };
+  for (const invalid of [{ ...control, boot_id: "different-boot" }, { ...control, connection_id: "" },
+    { ...control, valid_until_ms: time + 28001 }]) {
+    const latest = parseLatest({ server_time_ms: time, received_at_ms: when, reading, control: invalid }, deviceId);
+    assert.equal(latest.control, undefined);
+    device.accept(latest, 0);
+    assert.equal(device.controls(0), null);
+    assert.equal(device.display(null, 0), null);
+  }
+  const valid = parseLatest({ server_time_ms: time, received_at_ms: when, reading, control }, deviceId);
+  device.accept(valid, 1);
+  assert.ok(device.controls(1));
+  device.disconnected();
+  assert.equal(device.controls(1), null);
+  assert.equal(device.display(null, 1), null);
+});

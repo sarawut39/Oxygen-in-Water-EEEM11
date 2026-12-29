@@ -134,7 +134,7 @@ function indicator(id: string, x: unknown) {
     `${id} ${typeof x === "boolean" ? (x ? "ON" : "OFF") : "unknown"}`,
   );
 }
-export function render(r: Reading | null) {
+export function render(r: Partial<Reading> | null) {
   const x: Partial<Reading> = r ?? {};
   readout("do", x.do_mg_l);
   for (const [id] of fields) {
