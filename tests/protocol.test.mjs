@@ -133,3 +133,46 @@ test("late latest responses leave fresh telemetry visible but do not authorize a
     3200, 200);
   assert.equal(device.controls(3200).connection_id, "link");
 });
+
+
+test("late and regressing responses cannot revive an offline state or replace a newer heartbeat", () => {
+  const device = new DeviceState();
+  const control = { boot_id: reading.boot_id, connection_id: "race", seen_at_ms: when,
+    valid_until_ms: when + 28000, state_at_ms: when, poll_seq: 4, state: { ...reading, alarm_active: false } };
+  const initial = parseLatest({ server_time_ms: when, received_at_ms: when, reading, control }, deviceId);
+  device.accept(initial, 0);
+  const next = { ...initial, serverTime: when + 8000, control: { ...control, seen_at_ms: when + 8000,
+    valid_until_ms: when + 36000, state_at_ms: when + 8000, poll_seq: 5 } };
+  device.accept(next, 8000);
+  assert.equal(device.isCurrent(next), true);
+  device.disconnected();
+  assert.equal(device.accept(initial, 8500), false);
+  assert.equal(device.view(8500).status, "offline");
+  const regressed = { ...initial, serverTime: when + 9000 };
+  assert.equal(device.accept(regressed, 9000), false);
+  assert.equal(device.isCurrent(regressed), false);
+  assert.equal(device.view(9000).status, "offline");
+  const recovered = { ...next, serverTime: when + 10000 };
+  device.accept(recovered, 10000);
+  assert.equal(device.controls(10000).poll_seq, 5);
+});
+
+
+test("V3 reported maximum gap preserves the exact 28s lease and latency safety margin", () => {
+  const gap = 23725;
+  const lease = { boot_id: reading.boot_id, connection_id: "v3-gap", seen_at_ms: when,
+    valid_until_ms: when + 28000, state_at_ms: when, poll_seq: 173, state: { ...reading, alarm_active: false } };
+  const snapshot = parseLatest({ server_time_ms: when + gap, received_at_ms: when, reading, control: lease }, deviceId);
+  const device = new DeviceState();
+  device.accept(snapshot, gap, 2774);
+  assert.ok(device.controls(gap), "one millisecond before the safety cutoff");
+  device.accept(snapshot, gap, 2775);
+  assert.equal(device.controls(gap), null, "exactly at the safety cutoff");
+  assert.equal(device.view(gap).status, "live", "telemetry and command readiness remain independent");
+  const refreshed = parseLatest({ server_time_ms: when + gap, received_at_ms: when, reading,
+    control: { ...lease, seen_at_ms: when + gap, valid_until_ms: when + gap + 28000,
+      state_at_ms: when + gap, poll_seq: 174 } }, deviceId);
+  device.accept(refreshed, gap + 100, 100);
+  assert.equal(device.controls(gap + 100).poll_seq, 174);
+  assert.equal(device.controls(gap + 100 + 28000), null);
+});

@@ -16,6 +16,8 @@ type DashboardSession = {
   historyRequest?: AbortController;
   alarmRequest?: AbortController;
   readFailed: boolean;
+  networkOffline?: boolean;
+  quotaBlockedUntil?: number;
   nextPoll: number;
   refreshAfter: number;
   alarms: HistoryAlarm[];
@@ -185,26 +187,38 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
   if (!session) return;
   if (Date.now() >= session.credentials.expiresAt) { logout("Session expired. Sign in again."); return; }
   const tell = (message: string) => { session.commandMessage = message; updateDashboard(); };
-  if (session.readFailed || document.hidden) { tell("ESP32 control link unavailable. Command was not sent"); return; }
-  let link = session.device.controls(pressed);
+  if (session.networkOffline || document.hidden) { tell("ESP32 control link unavailable. Command was not sent"); return; }
+  if (pressed < (session.quotaBlockedUntil ?? 0)) { tell(rejectedCommands.QUOTA_EXHAUSTED); return; }
+  let link = session.readFailed || session.commandRefreshRequired ? null : session.device.controls(pressed);
   const shown = session.device.display(session.device.view(pressed).reading);
-  if (!shown) { tell("ESP32 is not ready. Command was not sent"); return; }
   const previous = session.commandPending;
+  if (!shown) {
+    // An unknown displayed value cannot define a safe toggle intent. Refresh only.
+    if (!previous) await poll(session);
+    if (active === session && !session.commandPending) tell(session.device.controls(performance.now())
+      ? "ESP32 is ready. Review the current state and press again" : "ESP32 is not ready. Command was not sent");
+    return;
+  }
   const startPending = previous?.field === "system_enabled" && previous.value === true;
-  if ((field === "vfd_manual" || field === "freq_select") && (link?.state.mode_auto ?? shown.mode_auto)) {
+  if (link && (field === "vfd_manual" || field === "freq_select") && link.state.mode_auto) {
     tell(rejectedCommands.MODE_REQUIRED); return;
   }
   const expected = link?.state[field] ?? shown[field];
   const value = field === "system_enabled" && startPending ? false : select(expected);
   const stop = field === "system_enabled" && value === false;
   if (previous?.field === "system_enabled" && previous.value === false ||
-      !stop && (previous || session.commandRefreshRequired)) { tell("Another command is pending or refreshing its state"); return; }
+      !stop && previous) { tell("Another command is pending or refreshing its state"); return; }
   if (link) {
     const blocked = !stop && session.device.settingConflict(field, link) ? "STATE_CONFLICT" : controlRejection(field, value, link.state);
     if (blocked) { tell(rejectedCommands[blocked]); return; }
     if (!stop && sameControlValue(value, expected)) { tell("ESP32 already reports this setting"); return; }
   }
   previous?.cancel.abort();
+  // Own the next readiness read. A background response must not overwrite the
+  // state used to authorize this click or a newer priority STOP.
+  clearTimeout(session.pollTimer);
+  session.pending?.abort();
+  session.pending = undefined;
   const pendingCommand = { field, value, cancel: new AbortController() };
   session.commandPending = pendingCommand;
   if (field === "mode_auto") {
@@ -220,16 +234,49 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
   })));
   const timeout = AbortSignal.timeout(42_000);
   const signal = AbortSignal.any([session.lifetime.signal, pendingCommand.cancel.signal, timeout]);
+  let submissionStarted = false;
   try {
     if (!link) {
-      // A slower idle refresh saves quota. Refresh an aged link only for this click.
-      // Abort the click if the target setting or device changed while refreshing.
-      const started = performance.now();
-      const latest = await session.api.latest(session.credentials.token, session.deviceId, signal);
-      if (signal.aborted || session.commandPending !== pendingCommand) return;
-      session.device.accept(latest, performance.now(), performance.now() - started);
-      link = session.device.controls(performance.now());
-      if (!link || link.boot_id !== shown.boot_id) { tell("ESP32 is not ready. Command was not sent"); return; }
+      // At most two read-only requests within the original click window. A
+      // temporarily missing heartbeat can be renewed without repeating a command.
+      const readinessSignal = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+      const readinessDeadline = pressed + 20_000;
+      let retryDelay = 2000;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) {
+          // Reserve time for the second read within the original click window.
+          const delay = Math.min(retryDelay, Math.max(0, readinessDeadline - performance.now() - 2500));
+          await new Promise<void>(resolve => setTimeout(resolve, delay));
+        }
+        if (readinessSignal.aborted || performance.now() >= readinessDeadline || active !== session ||
+            session.commandPending !== pendingCommand || session.networkOffline || document.hidden) break;
+        const started = performance.now();
+        try {
+          const latest = await session.api.latest(session.credentials.token, session.deviceId, readinessSignal);
+          if (readinessSignal.aborted || active !== session || session.commandPending !== pendingCommand ||
+              session.networkOffline || document.hidden) break;
+          const receivedAt = performance.now();
+          session.device.accept(latest, receivedAt, receivedAt - started);
+          if (!session.device.isCurrent(latest)) continue;
+          session.readFailed = false;
+          if (latest.reading && latest.reading.boot_id !== shown.boot_id) {
+            tell("ESP32 restarted. Review the current state and press again"); return;
+          }
+          link = session.device.controls(receivedAt);
+          if (link) { session.commandRefreshRequired = false; break; }
+          // Allow a near-expiry heartbeat time to renew before the final read.
+          // This does not authorize a command or extend the old lease.
+          if (latest.reading && latest.control) retryDelay = Math.max(2000,
+            Math.min(5000, latest.control.valid_until_ms - latest.serverTime));
+        } catch (error) {
+          if (readinessSignal.aborted || active !== session || session.commandPending !== pendingCommand) break;
+          if (error instanceof Error && (error.message === sessionError || error.message === "QUOTA_EXHAUSTED")) throw error;
+          session.readFailed = true;
+        }
+      }
+      if (active !== session || session.commandPending !== pendingCommand) return;
+      if (!link || link.boot_id !== shown.boot_id || readinessSignal.aborted || performance.now() >= readinessDeadline ||
+          session.networkOffline || document.hidden) { tell("ESP32 is not ready. Command was not sent"); return; }
       if (!stop && (!sameControlValue(link.state[field], expected) || session.device.settingConflict(field, link))) {
         tell(rejectedCommands.STATE_CONFLICT); return;
       }
@@ -237,8 +284,11 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
       if (blocked) { tell(rejectedCommands[blocked]); return; }
       if (!stop && sameControlValue(value, expected)) { tell("ESP32 already reports this setting"); return; }
     }
+    if (signal.aborted || session.networkOffline || document.hidden || active !== session ||
+        session.commandPending !== pendingCommand || Date.now() >= session.credentials.expiresAt) return;
     const id = `${Math.floor(link.serverTime)}-${crypto.randomUUID().replaceAll("-", "")}`;
     session.commandRefreshRequired = true;
+    submissionStarted = true;
     const originalLink = link;
     const submitStarted = performance.now();
     const originalDeadline = Math.min(link.valid_until_ms, link.serverTime + 25_000) - 1500;
@@ -248,7 +298,8 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
         () => session.api.submitCommand(session.credentials.token, session.deviceId, id, originalLink, field, value, signal),
         signal,
         () => {
-          if (active !== session || session.commandPending !== pendingCommand || session.readFailed ||
+          if ((field === "system_enabled" || field === "vfd_manual") && value === true) return false;
+          if (active !== session || session.commandPending !== pendingCommand || session.readFailed || session.networkOffline ||
               document.hidden || Date.now() >= session.credentials.expiresAt ||
               originalLink.serverTime + performance.now() - submitStarted >= originalDeadline) return false;
           const current = session.device.controls(performance.now());
@@ -311,13 +362,15 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
   } catch (error) {
     if (session.commandPending !== pendingCommand) return;
     if (sessionInvalid(error, session)) return;
-    session.commandMessage = error instanceof Error && rejectedCommands[error.message] || "No acknowledgement from ESP32";
+    if (error instanceof Error && error.message === "QUOTA_EXHAUSTED") {
+      session.quotaBlockedUntil = performance.now() + 60_000;
+      session.readFailed = true;
+    }
+    session.commandMessage = error instanceof Error && rejectedCommands[error.message] ||
+      (submissionStarted ? "No acknowledgement from ESP32" : "ESP32 is not ready. Command was not sent");
   } finally {
     if (active === session && session.commandPending === pendingCommand) {
       session.commandPending = undefined;
-      const pending = session.pending;
-      session.pending = undefined;
-      pending?.abort();
       updateDashboard();
       void poll(session);
     }
@@ -367,7 +420,13 @@ async function loadAlarms() {
 }
 
 async function poll(session: DashboardSession) {
-  if (active !== session || document.hidden || session.pending) return;
+  if (active !== session || document.hidden || session.pending || session.commandPending) return;
+  const quotaWait = (session.quotaBlockedUntil ?? 0) - performance.now();
+  if (quotaWait > 0) {
+    clearTimeout(session.pollTimer);
+    session.pollTimer = setTimeout(() => { void poll(session); }, quotaWait);
+    return;
+  }
   const afterCommand = session.commandRefreshRequired && !session.commandPending;
   clearTimeout(session.pollTimer);
   const request = new AbortController();
@@ -376,17 +435,27 @@ async function poll(session: DashboardSession) {
   try {
     const latest = await session.api.latest(session.credentials.token, session.deviceId, request.signal);
     if (active !== session || request.signal.aborted) return;
-    session.readFailed = false;
-    if (afterCommand) session.commandRefreshRequired = false;
     session.nextPoll = pollIntervalMs;
     const control = latest.reading ? latest.control : undefined;
     console.info("Bench latest", control ? { boot_id: control.boot_id, connection_id: control.connection_id,
       poll_seq: control.poll_seq, seen_at_ms: control.seen_at_ms, server_time_ms: latest.serverTime } :
       { control: "absent", server_time_ms: latest.serverTime });
     const receivedAt = performance.now();
-    if (session.device.accept(latest, receivedAt, receivedAt - startedAt)) {
-      const reading = session.device.view(performance.now()).reading;
-      if (reading) addLivePoint(reading);
+    const changed = session.device.accept(latest, receivedAt, receivedAt - startedAt);
+    if (session.device.isCurrent(latest)) {
+      session.readFailed = false;
+      session.networkOffline = false;
+      session.quotaBlockedUntil = undefined;
+      if (afterCommand) session.commandRefreshRequired = false;
+      if (session.device.controls(receivedAt) && (session.commandMessage === "ESP32 is not ready. Command was not sent" ||
+          session.commandMessage === "ESP32 control link unavailable. Command was not sent" ||
+          session.commandMessage === rejectedCommands.QUOTA_EXHAUSTED)) {
+        session.commandMessage = "ESP32 is ready. Review the current state and press again";
+      }
+      if (changed) {
+        const reading = session.device.view(performance.now()).reading;
+        if (reading) addLivePoint(reading);
+      }
     }
     if (!session.commandPending && performance.now() >= session.refreshAfter) {
       session.refreshAfter = performance.now() + 120_000;
@@ -395,8 +464,10 @@ async function poll(session: DashboardSession) {
     }
   } catch (error) {
     if (active !== session || request.signal.aborted || sessionInvalid(error, session)) return;
-    session.nextPoll = error instanceof Error && error.message === "QUOTA_EXHAUSTED" ? 60_000 :
-      session.readFailed ? Math.min(session.nextPoll * 2, pollIntervalMs) : 2_000;
+    if (error instanceof Error && error.message === "QUOTA_EXHAUSTED") {
+      session.quotaBlockedUntil = performance.now() + 60_000;
+      session.nextPoll = 60_000;
+    } else session.nextPoll = session.readFailed ? Math.min(session.nextPoll * 2, pollIntervalMs) : 2_000;
     session.readFailed = true;
   } finally {
     if (session.pending === request) session.pending = undefined;
@@ -494,10 +565,14 @@ document.addEventListener("visibilitychange", () => {
     resume();
   }
 });
-window.addEventListener("online", resume);
+window.addEventListener("online", () => {
+  if (active) active.networkOffline = false;
+  resume();
+});
 window.addEventListener("offline", () => {
   if (!active) return;
   active.readFailed = true;
+  active.networkOffline = true;
   active.device.disconnected();
   const pending = active.pending;
   active.pending = undefined;

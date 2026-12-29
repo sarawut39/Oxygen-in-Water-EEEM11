@@ -8,8 +8,8 @@ const contract = JSON.parse(readFileSync(new URL("../https-command-contract-v1.j
 const link = { boot_id: "bench-quota-boot", connection_id: "bench-quota-link" };
 const auth = { ...link, device_id: deviceId, command_protocol_version: 1, device_token: fakeDeviceToken() };
 
-for (const [normal, stops, spacing, limit] of [[60, 2, 1300000, 35000], [180, 4, 450000, 45000]]) {
- test(`24h workload including retry, cache eviction, ${normal + stops} commands and 20s Browser refresh meets ${limit}`, () => {
+for (const [normal, stops, spacing, limit, readinessReads = 0] of [[60, 2, 1300000, 35000], [180, 4, 450000, 45000], [180, 4, 450000, 45000, 2]]) {
+ test(`24h workload including retry, cache eviction, ${normal + stops} commands and 20s Browser refresh, ${readinessReads} readiness reads per click meets ${limit}`, () => {
   let elapsed = 0;
   const app = runtime({clock: () => when + elapsed});
   app.context.setupEEEM12();
@@ -49,6 +49,7 @@ for (const [normal, stops, spacing, limit] of [[60, 2, 1300000, 35000], [180, 4,
     }
     if (elapsed < nextPoll) continue;
     if (commands < normal + stops && elapsed >= 16000 + commands * spacing) {
+      for (let i = 0; i < readinessReads; i++) assert.equal(app.post({action: "latest", session_token}).ok, true);
       const field = commands < normal ? "mode_auto" : "system_enabled";
       const value = field === "mode_auto" ? !state[field] : false;
       const request = {...link, device_id: deviceId, command_protocol_version: 1, session_token,
@@ -84,7 +85,7 @@ for (const [normal, stops, spacing, limit] of [[60, 2, 1300000, 35000], [180, 4,
     }
   }
   const properties = app.metrics.reads + app.metrics.writes;
-  console.info("BENCH DAY", JSON.stringify({commands, warmPolls, coldPolls, activePolls, ...app.metrics, properties}));
+  console.info("BENCH DAY", JSON.stringify({commands, readinessReads, warmPolls, coldPolls, activePolls, ...app.metrics, properties}));
   assert.equal(commands, normal + stops);
   assert.ok(activePolls > 0);
   assert.ok(warmPolls > coldPolls && coldPolls > 0);

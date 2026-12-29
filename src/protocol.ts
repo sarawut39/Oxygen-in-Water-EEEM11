@@ -94,7 +94,6 @@ export class DeviceState {
   }
 
   accept(latest: Latest, now: number, responseLatencyMs = 0) {
-    this.online = true;
     const previous = this.sample?.reading;
     const reading = latest.reading;
     if (previous && reading && (reading.timestamp_ms < previous.timestamp_ms ||
@@ -103,6 +102,13 @@ export class DeviceState {
     const changed = reading !== null && (!previous || previous.boot_id !== reading.boot_id ||
       previous.seq !== reading.seq || previous.timestamp_ms !== reading.timestamp_ms);
     if (this.sample && latest.serverTime < this.sample.serverTime) return false;
+    const priorControl = this.sample?.reading ? this.sample.control : undefined;
+    const nextControl = latest.reading ? latest.control : undefined;
+    if (priorControl && nextControl && priorControl.boot_id === nextControl.boot_id &&
+        (nextControl.seen_at_ms < priorControl.seen_at_ms || nextControl.state_at_ms < priorControl.state_at_ms ||
+          (nextControl.connection_id === priorControl.connection_id && nextControl.poll_seq !== undefined &&
+            priorControl.poll_seq !== undefined && nextControl.poll_seq < priorControl.poll_seq))) return false;
+    this.online = true;
     if (reading?.boot_id !== this.confirmedControl?.boot_id) this.confirmedControl = undefined;
     if (latest.reading && latest.control &&
         (!this.confirmedControl || latest.control.state_at_ms >= this.confirmedControl.state_at_ms)) {
@@ -112,6 +118,10 @@ export class DeviceState {
     this.observedAt = now;
     this.responseLatencyMs = responseLatencyMs;
     return changed;
+  }
+
+  isCurrent(latest: Latest) {
+    return this.sample === latest;
   }
 
   controls(now: number) {

@@ -982,7 +982,7 @@ test("explicit lock BUSY is retried by the Website with one ID and authoritative
   const ids = [];
   await scenario(async ({page, app: server, login, now}) => {
     app = server;
-    const state = {...telemetry(now()), alarm_active:false};
+    const state = {...telemetry(now(), { mode_auto: false }), alarm_active:false};
     assert.ok(app.sensor("busy-initial", state).ok);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
     const device = {command_protocol_version:1, device_id:config.deviceId, device_token:fakeDeviceToken(),
@@ -990,20 +990,20 @@ test("explicit lock BUSY is retried by the Website with one ID and authoritative
     assert.ok(app.post({...device, action:"device-command-poll", timestamp_ms:now(), poll_seq:0, state}).ok);
     await page.goto(pageUrl);
     await login();
-    const system = page.locator("#system");
+    const system = page.locator("#hz");
     await expect(system).toBeEnabled();
     await system.click();
     await expect.poll(() => accepted?.status).toBe("queued");
     assert.equal(ids.length, 2);
     assert.equal(ids[0], ids[1]);
-    await expect(system).toHaveText("OFF");
+    await expect(system).toHaveText("50 Hz");
     const delivery = app.post({...device, action:"device-command-poll", timestamp_ms:now(), poll_seq:1, state});
     assert.equal(delivery.command.command_id, ids[0]);
-    state.system_enabled = true;
+    state.freq_select = 60;
     assert.equal(app.post({...device, action:"device-command-ack", command_id:ids[0],
       status:"applied", timestamp_ms:now(), executed_at_ms:now(), state}).status, "applied");
     await expect(page.locator("#status")).toContainText("Command confirmed by ESP32");
-    await expect(system).toHaveText("ON");
+    await expect(system).toHaveText("60 Hz");
   }, {override: async (request) => {
     if (request.action !== "command-submit") return;
     ids.push(request.command_id);
@@ -1087,4 +1087,274 @@ test("historical alarm activations do not remain active after clear or reboot", 
     await expect(page.locator("#alarm-list li").filter({hasText:"pressure-clear"})).toContainText("Cleared");
     await expect(page.locator("#alarm-list li").filter({hasText:"current-active"})).toContainText("Active");
   });
+});
+
+test("readiness refresh waits for a renewed heartbeat before issuing a single command", { timeout: 25000 }, async () => {
+  let server, device, state, heartbeat, reads = 0;
+  await scenario(async ({ page, app, login, now, calls }) => {
+    server = app;
+    state = { ...telemetry(now()), alarm_active: true };
+    assert.equal(app.sensor("readiness-recovery", state).ok, true);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "renewed-link" };
+    let seq = 0;
+    heartbeat = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    await page.goto(pageUrl);
+    await login();
+    await expect(page.locator("#system")).toHaveText("OFF");
+    await expect(page.locator("#status")).toContainText("Control link unavailable or busy");
+    const submitted = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit", { timeout: 12000 });
+    await page.locator("#system").click();
+    assert.equal((await (await submitted).json()).command.status, "queued");
+    const delivery = heartbeat().command;
+    assert.equal(delivery.field, "system_enabled");
+    assert.equal(delivery.value, true);
+    assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
+      status: "rejected", reason: "SENSOR_DISCONNECTED", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
+    await expect(page.locator("#status")).toContainText("(SENSOR_DISCONNECTED)");
+    await expect(page.locator("#system")).toHaveText("OFF");
+    assert.equal(calls.filter(action => action === "command-submit").length, 1);
+  }, { override: request => {
+    if (request.action !== "latest") return;
+    if (++reads === 3) assert.equal(heartbeat().ok, true);
+    return server.post(request);
+  }});
+});
+
+test("unknown frontend state refreshes on click without guessing an ON command", async () => {
+  await scenario(async ({ page, app, login, now, calls }) => {
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    await page.goto(pageUrl);
+    await login();
+    await expect(page.locator("#status")).toContainText("Waiting for ESP32 telemetry");
+    const state = { ...telemetry(now()), alarm_active: false };
+    assert.equal(app.sensor("initial-recovered", state).ok, true);
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "initial-recovery" };
+    assert.equal(app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: 0, state }).ok, true);
+    await page.locator("#system").click();
+    await expect(page.locator("#system")).toHaveText("OFF");
+    await expect(page.locator("#status")).not.toContainText("Control link unavailable or busy");
+    assert.equal(calls.filter(action => action === "command-submit").length, 0);
+  });
+});
+
+
+test("near-expiry heartbeat and slow response recover with a bounded second read", { timeout: 25000 }, async () => {
+  let server, heartbeat, advanceClock, reads = 0;
+  await scenario(async ({ page, app, login, now, advance, calls }) => {
+    server = app; advanceClock = advance;
+    const state = { ...telemetry(now(), { mode_auto: false }), alarm_active: false };
+    assert.equal(app.sensor("latency-initial", state).ok, true);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "latency-link" };
+    let seq = 0;
+    heartbeat = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    assert.equal(heartbeat().ok, true);
+    advance(26000);
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#hz")).toHaveText("50 Hz");
+    await expect(page.locator("#status")).toContainText("Control link unavailable or busy");
+    const pending = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit");
+    await page.locator("#hz").click();
+    assert.equal((await (await pending).json()).command.status, "queued");
+    const delivery = heartbeat().command;
+    assert.equal(delivery.field, "freq_select"); assert.equal(delivery.value, 60);
+    state.freq_select = 60;
+    assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
+      status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
+    await expect(page.locator("#hz")).toHaveText("60 Hz");
+    assert.equal(calls.filter(action => action === "command-submit").length, 1);
+  }, { override: async request => {
+    if (request.action !== "latest") return;
+    if (++reads === 3) { advanceClock(4000); assert.equal(heartbeat().ok, true); }
+    const response = server.post(request);
+    if (reads <= 2) await new Promise(resolve => setTimeout(resolve, 1200));
+    return response;
+  }});
+});
+
+test("a replacement boot requires a fresh user click and automatically restores command readiness", async () => {
+  await scenario(async ({ page, app, login, now, advance, calls }) => {
+    let state = { ...telemetry(now()), alarm_active: false };
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    assert.equal(app.sensor("old-boot", state).ok, true);
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#system")).toHaveText("OFF");
+    advance(1000);
+    state = { ...telemetry(now(), { boot_id: "replacement-boot" }), alarm_active: true };
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "replacement-link" };
+    let seq = 0;
+    const heartbeat = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    assert.equal(heartbeat().ok, true);
+    assert.equal(app.sensor("replacement-boot", state).ok, true);
+    await page.locator("#system").click();
+    await expect(page.locator("#status")).toContainText("ESP32 restarted. Review the current state and press again");
+    await expect(page.locator("#status")).not.toContainText("Control link unavailable or busy");
+    assert.equal(calls.filter(action => action === "command-submit").length, 0);
+    const pending = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit");
+    await page.locator("#system").click();
+    assert.equal((await (await pending).json()).command.status, "queued");
+    const delivery = heartbeat().command;
+    assert.equal(delivery.boot_id, state.boot_id);
+    assert.equal(delivery.connection_id, device.connection_id);
+    assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
+      status: "rejected", reason: "DO_SAFETY_LOW", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
+    await expect(page.locator("#status")).toContainText("(DO_SAFETY_LOW)");
+    assert.equal(calls.filter(action => action === "command-submit").length, 1);
+  });
+});
+
+test("explicit BUSY for START is never automatically resubmitted", async () => {
+  let submits = 0;
+  await scenario(async ({ page, app, login, now }) => {
+    const state = { ...telemetry(now()), alarm_active: false };
+    assert.equal(app.sensor("on-busy", state).ok, true);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "on-busy-link" };
+    assert.equal(app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: 0, state }).ok, true);
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#system")).toHaveText("OFF");
+    await page.locator("#system").click();
+    await expect(page.locator("#status")).toContainText("Google server is busy");
+    await page.waitForTimeout(1900);
+    assert.equal(submits, 1);
+    await expect(page.locator("#system")).toHaveText("OFF");
+    assert.equal(app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: 1, state }).command, null);
+  }, { override: request => {
+    if (request.action === "command-submit") { submits++; return { ok: false, error: "BUSY" }; }
+  }});
+});
+
+test("STOP supersedes a START during readiness recovery without sending the old ON", { timeout: 20000 }, async () => {
+  let server, heartbeat, reads = 0, release;
+  const held = new Promise(resolve => { release = resolve; });
+  try {
+    await scenario(async ({ page, app, login, now, calls }) => {
+      server = app;
+      const state = { ...telemetry(now()), alarm_active: true };
+      assert.equal(app.sensor("stop-recovery", state).ok, true);
+      app.props.set("COMMAND_CONTROL_ENABLED", "true");
+      const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+        boot_id: state.boot_id, connection_id: "stop-recovery-link" };
+      let seq = 0;
+      heartbeat = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+      await page.goto(pageUrl); await login();
+      await expect(page.locator("#system")).toHaveText("OFF");
+      await page.locator("#system").click();
+      await expect.poll(() => reads).toBe(2);
+      assert.equal(heartbeat().ok, true);
+      const pending = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit");
+      await page.locator("#system").click();
+      assert.equal((await (await pending).json()).command.status, "queued");
+      const delivery = heartbeat().command;
+      assert.equal(delivery.value, false);
+      release();
+      assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
+        status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
+      await expect(page.locator("#status")).toContainText("Command confirmed by ESP32");
+      assert.equal(calls.filter(action => action === "command-submit").length, 1);
+      assert.equal(heartbeat().command, null);
+    }, { override: async (request, route) => {
+      if (request.action !== "latest") return;
+      if (++reads === 2) {
+        const stale = server.post(request);
+        await held;
+        await route.fulfill({ json: stale, headers: { "access-control-allow-origin": "*" } }).catch(() => {});
+        return false;
+      }
+    }});
+  } finally { release(); }
+});
+
+
+test("explicit quota exhaustion retains the sixty-second cooldown even when operators press controls", async () => {
+  let quota = false;
+  await scenario(async ({ page, app, login, now, calls }) => {
+    const state = { ...telemetry(now(), { mode_auto: false }), alarm_active: false };
+    assert.equal(app.sensor("readiness-quota", state).ok, true);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    assert.equal(app.post({ action: "device-command-poll", command_protocol_version: 1, device_id: config.deviceId,
+      device_token: fakeDeviceToken(), boot_id: state.boot_id, connection_id: "readiness-quota", timestamp_ms: now(), poll_seq: 0, state }).ok, true);
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#hz")).toHaveText("50 Hz");
+    quota = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.locator("#status")).toContainText("Retrying HTTPS");
+    const before = calls.filter(action => action === "latest").length;
+    await page.locator("#system").click();
+    await expect(page.locator("#status")).toContainText("Google service quota exhausted");
+    await page.locator("#mode").click();
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    assert.equal(calls.filter(action => action === "latest").length, before);
+    assert.equal(calls.filter(action => action === "command-submit").length, 0);
+  }, { override: request => request.action === "latest" && quota ? { ok: false, error: "QUOTA_EXHAUSTED" } : undefined });
+});
+
+
+test("V3 observed 23725 ms heartbeat gap recovers when the second read crosses renewal", { timeout: 30000 }, async () => {
+  const gap = 23725;
+  let server, heartbeat, advanceClock, nowClock, firstHeartbeatAt, firstReadFinished, reads = 0;
+  await scenario(async ({ page, app, login, now, advance, calls }) => {
+    server = app; advanceClock = advance; nowClock = now;
+    const state = { ...telemetry(now(), { mode_auto: false }), alarm_active: false };
+    assert.equal(app.sensor("v3-observed-gap", state).ok, true);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+    const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
+      boot_id: state.boot_id, connection_id: "v3-observed-gap" };
+    let seq = 0;
+    heartbeat = () => app.post({ ...device, action: "device-command-poll", timestamp_ms: now(), poll_seq: seq++, state });
+    await page.goto(pageUrl); await login();
+    await expect(page.locator("#hz")).toHaveText("50 Hz");
+    await expect(page.locator("#status")).toContainText("Control link unavailable or busy");
+    firstHeartbeatAt = now();
+    assert.equal(heartbeat().ok, true);
+    // The displayed state has not been polled again during this 14.5s interval.
+    await page.clock.install({ time: new Date(now()) });
+    advance(14500);
+    await page.clock.fastForward(14500);
+    const pending = page.waitForResponse(response => response.request().postDataJSON()?.action === "command-submit", { timeout: 22000 });
+    await page.locator("#hz").click();
+    assert.equal((await (await pending).json()).command.status, "queued");
+    const delivery = heartbeat().command;
+    assert.equal(delivery.field, "freq_select");
+    assert.equal(delivery.value, 60);
+    state.freq_select = 60;
+    const stamp = now();
+    const ack = { ...device, action: "device-command-ack", command_id: delivery.command_id,
+      status: "applied", timestamp_ms: stamp, executed_at_ms: stamp, state };
+    assert.equal(app.post(ack).status, "applied");
+    assert.equal(app.post(ack).status, "applied"); // repeat an ACK whose response was lost
+    await expect(page.locator("#hz")).toHaveText("60 Hz");
+    assert.equal(calls.filter(action => action === "command-submit").length, 1);
+    assert.equal(heartbeat().command, null);
+  }, { override: async request => {
+    if (request.action !== "latest") return;
+    if (++reads === 2) {
+      // Request-side latency: the server snapshots its lease at age 21s,
+      // leaving 7s but less than the 6.5s RTT + 1.5s safety margin.
+      await new Promise(resolve => setTimeout(resolve, 6500));
+      advanceClock(6500);
+      const result = server.post(request);
+      firstReadFinished = Date.now();
+      return result;
+    }
+    if (reads === 3) {
+      const since = Date.now() - firstReadFinished;
+      if (nowClock() - firstHeartbeatAt + since >= gap) {
+        advanceClock(gap - (nowClock() - firstHeartbeatAt));
+        assert.equal(heartbeat().ok, true);
+      } else {
+        advanceClock(since);
+        const stale = server.post(request);
+        await new Promise(resolve => setTimeout(resolve, 4500));
+        return stale;
+      }
+    }
+    return server.post(request);
+  }});
 });
