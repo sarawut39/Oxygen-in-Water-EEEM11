@@ -199,13 +199,13 @@ test("fresh authenticated control heartbeat remains usable while sensor telemetr
 });
 
 
-test("stale sensors do not bypass a mismatched boot, invalid connection or actual network loss", () => {
+test("independent heartbeat preserves boot identity, connection validation and actual network loss", () => {
   const time = when + offlineAfterMs + 1000;
   const device = new DeviceState();
   const control = { boot_id: reading.boot_id, connection_id: "current-link", seen_at_ms: time,
     valid_until_ms: time + 28000, state_at_ms: time, poll_seq: 9,
     state: { ...reading, mode_auto: false, alarm_active: true } };
-  for (const invalid of [{ ...control, boot_id: "different-boot" }, { ...control, connection_id: "" },
+  for (const invalid of [{ ...control, boot_id: "" }, { ...control, connection_id: "" },
     { ...control, valid_until_ms: time + 28001 }]) {
     const latest = parseLatest({ server_time_ms: time, received_at_ms: when, reading, control: invalid }, deviceId);
     assert.equal(latest.control, undefined);
@@ -219,4 +219,45 @@ test("stale sensors do not bypass a mismatched boot, invalid connection or actua
   device.disconnected();
   assert.equal(device.controls(1), null);
   assert.equal(device.display(null, 1), null);
+});
+
+test("current heartbeat supports absent and previous-boot telemetry without mixing state", () => {
+  for (const sample of [{ reading: null, received_at_ms: null }, { reading, received_at_ms: when }]) {
+    const device = new DeviceState();
+    const time = when + 1000;
+    const control = { boot_id: "new-boot", connection_id: "new-link", seen_at_ms: time,
+      valid_until_ms: time + 28000, state_at_ms: time, poll_seq: 1,
+      state: { ...reading, mode_auto: false, alarm_active: true } };
+    const latest = parseLatest({ server_time_ms: time, ...sample, control }, deviceId);
+    device.accept(latest, 0);
+    assert.equal(device.controls(0).boot_id, "new-boot");
+    assert.equal(device.view(0).reading, null);
+    assert.equal(device.display(null, 0).boot_id, "new-boot");
+    assert.equal(device.settingConflict("mode_auto", device.controls(0)), false);
+    assert.equal(device.controls(28000), null);
+  }
+});
+
+test("invalid sensor payloads and reordered telemetry cannot invalidate an authenticated current heartbeat", () => {
+  const time = when + 1000;
+  const control = { boot_id: reading.boot_id, connection_id: "current-link", seen_at_ms: time,
+    valid_until_ms: time + 28000, state_at_ms: time, poll_seq: 10,
+    state: { ...reading, alarm_active: true } };
+  for (const field of ["do_mg_l", "ph", "temperature_c", "pressure_bar", "voltage_v", "current_a",
+    "power_w", "energy_kwh", "line_frequency_hz", "power_factor"]) {
+    const latest = parseLatest({ server_time_ms: time, received_at_ms: when,
+      reading: { ...reading, [field]: "invalid" }, control }, deviceId);
+    assert.equal(latest.reading, null);
+    assert.equal(latest.control.boot_id, reading.boot_id);
+  }
+  assert.equal(parseLatest({ server_time_ms: time, received_at_ms: when,
+    reading: { ...reading, device_id: "other-device" }, control }, deviceId), null);
+  const device = new DeviceState();
+  device.accept(parseLatest({ server_time_ms: when, received_at_ms: when, reading }, deviceId), 0);
+  const latest = parseLatest({ server_time_ms: time, received_at_ms: when,
+    reading: { ...reading, timestamp_ms: when - 100 }, control }, deviceId);
+  device.accept(latest, 1000);
+  assert.equal(device.view(1000).reading, null);
+  assert.equal(device.controls(1000).poll_seq, 10);
+  assert.equal(device.settingConflict("mode_auto", device.controls(1000)), false);
 });

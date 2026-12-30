@@ -1,4 +1,4 @@
-﻿import assert from "node:assert/strict";
+import assert from "node:assert/strict";
 import { setTimeout as wait } from "node:timers/promises";
 import { chromium, expect } from "@playwright/test";
 import { createServer } from "vite";
@@ -19,7 +19,7 @@ let browser, context, heartbeatTimer, telemetryTimer;
 let state = { ...telemetry(Date.now(), { mode_auto: false }), alarm_active: false };
 let boot = 0, connection = 0, pollSeq = 0, sensorSeq = 0;
 let paused = false, heartbeatCount = 0, telemetryCount = 0, delayedReads = 0, failedReads = 0;
-let delayNext = false, failNext = false, failure;
+let delayNext = false, failNext = false, rebootOnClick = false, failure;
 const observedPollGap = 23725;
 let lastHeartbeatAt = 0, observedGapChecks = 0, ackResponseRetries = 0;
 const requests = [], acknowledgements = [], blocked = [];
@@ -91,6 +91,11 @@ try {
     const request = route.request().postDataJSON();
     if (request.action === "command-submit") requests.push(request);
     if (request.action === "latest" && failNext) { failNext = false; failedReads++; return route.abort("failed"); }
+    if (request.action === "latest" && rebootOnClick && await page.locator("#status").getAttribute("data-pending") === "system_enabled") {
+      rebootOnClick = false;
+      paused = false;
+      restart();
+    }
     const response = app.post(request);
     if (request.action === "latest" && delayNext) { delayNext = false; delayedReads++; await wait(2200); }
     await route.fulfill({ headers, json: response }).catch(() => {});
@@ -129,14 +134,16 @@ try {
     try { await changeFrequency(); } finally { clearTimeout(resumeTimer); paused = false; }
     // Reboot between telemetry samples. The new heartbeat cannot authorize an old boot.
     await until(base + 100_000);
-    restart();
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    paused = true;
+    await until(base + 130_000);
+    await expect(status).toContainText("Control link unavailable or busy", { timeout: 5000 });
     const before = requests.length;
-    await expect(status).toContainText("Control link unavailable or busy", { timeout: 25000 });
+    rebootOnClick = true;
     await page.locator("#system").click();
-    await wait(5000);
+    await expect(status).toContainText("ESP32 restarted. Review the current state and press again");
+    assert.equal(rebootOnClick, false);
     assert.equal(requests.length, before, "old boot must not authorize START");
-    await ready();
+    await expect(status).not.toContainText("Control link unavailable or busy");
     // Reproduce the observed V3 23,725ms inter-poll gap without extending the 28s lease.
     await until(base + 155_000);
     clearTimeout(heartbeatTimer);

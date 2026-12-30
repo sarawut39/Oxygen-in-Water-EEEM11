@@ -25,7 +25,7 @@ export type ControlPresence = {
 };
 
 export type Latest = { serverTime: number; receivedAt: number; reading: Reading; control?: ControlPresence } |
-  { serverTime: number; receivedAt: null; reading: null };
+  { serverTime: number; receivedAt: null; reading: null; control?: ControlPresence };
 
 export const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -52,16 +52,24 @@ export function parseReading(value: unknown, deviceId: string): Reading | null {
 export function parseLatest(value: unknown, deviceId: string): Latest | null {
   if (!isObject(value) || !epoch(value.server_time_ms)) return null;
   const serverTime = value.server_time_ms;
-  if (value.reading === null && value.received_at_ms === null) return { serverTime, receivedAt: null, reading: null };
+  const control = parseControl(value.control, serverTime);
+  if (value.reading === null && value.received_at_ms === null) return { serverTime, receivedAt: null, reading: null, ...(control ? { control } : {}) };
   const reading = parseReading(value.reading, deviceId);
   if (!reading || !epoch(value.received_at_ms) || value.received_at_ms > serverTime + futureToleranceMs ||
-      reading.timestamp_ms > value.received_at_ms + futureToleranceMs) return null;
-  const control = parseControl(value.control, reading.boot_id, serverTime);
+      reading.timestamp_ms > value.received_at_ms + futureToleranceMs) {
+    // Discard malformed sensor telemetry without discarding a separately
+    // validated heartbeat. Wrong device/protocol identity still fails closed.
+    if (control && isObject(value.reading) && value.reading.device_id === deviceId &&
+        value.reading.protocol_version === 1) {
+      return { serverTime, receivedAt: null, reading: null, control };
+    }
+    return null;
+  }
   return { serverTime, receivedAt: value.received_at_ms, reading, ...(control ? { control } : {}) };
 }
 
-function parseControl(value: unknown, bootId: string, now: number): ControlPresence | null {
-  if (!isObject(value) || value.boot_id !== bootId || !validId(value.connection_id) ||
+function parseControl(value: unknown, now: number): ControlPresence | null {
+  if (!isObject(value) || !validId(value.boot_id) || !validId(value.connection_id) ||
       !epoch(value.seen_at_ms) || value.seen_at_ms > now || !epoch(value.valid_until_ms) ||
       value.valid_until_ms !== value.seen_at_ms + 28000 || value.valid_until_ms <= now ||
       !epoch(value.state_at_ms) || value.state_at_ms > now + futureToleranceMs ||
@@ -71,7 +79,7 @@ function parseControl(value: unknown, bootId: string, now: number): ControlPrese
       (state.freq_select !== 50 && state.freq_select !== 60) ||
       !limit(state.do_min) || !limit(state.do_max) || state.do_min >= state.do_max) return null;
   return {
-    boot_id: bootId, connection_id: value.connection_id, seen_at_ms: value.seen_at_ms,
+    boot_id: value.boot_id, connection_id: value.connection_id, seen_at_ms: value.seen_at_ms,
     valid_until_ms: value.valid_until_ms, state_at_ms: value.state_at_ms,
     ...(typeof value.poll_seq === "number" && Number.isSafeInteger(value.poll_seq) && value.poll_seq >= 0
       ? { poll_seq: value.poll_seq } : {}),
@@ -85,6 +93,8 @@ function parseControl(value: unknown, bootId: string, now: number): ControlPrese
 export class DeviceState {
   private online: boolean | null = null;
   private sample?: Latest;
+  private lastAcceptedReading?: Reading;
+  private discardTelemetry = false;
   private observedAt = 0;
   private responseLatencyMs = 0;
   private confirmedControl?: ControlPresence;
@@ -94,26 +104,29 @@ export class DeviceState {
   }
 
   accept(latest: Latest, now: number, responseLatencyMs = 0) {
-    const previous = this.sample?.reading;
+    const previous = this.lastAcceptedReading;
     const reading = latest.reading;
-    if (previous && reading && (reading.timestamp_ms < previous.timestamp_ms ||
+    const regressed = !!(previous && reading && (reading.timestamp_ms < previous.timestamp_ms ||
       (reading.boot_id === previous.boot_id && reading.seq < previous.seq) ||
-      (reading.boot_id !== previous.boot_id && reading.timestamp_ms === previous.timestamp_ms))) return false;
-    const changed = reading !== null && (!previous || previous.boot_id !== reading.boot_id ||
+      (reading.boot_id !== previous.boot_id && reading.timestamp_ms === previous.timestamp_ms)));
+    if (regressed && !latest.control) return false;
+    const changed = !regressed && reading !== null && (!previous || previous.boot_id !== reading.boot_id ||
       previous.seq !== reading.seq || previous.timestamp_ms !== reading.timestamp_ms);
     if (this.sample && latest.serverTime < this.sample.serverTime) return false;
-    const priorControl = this.sample?.reading ? this.sample.control : undefined;
-    const nextControl = latest.reading ? latest.control : undefined;
-    if (priorControl && nextControl && priorControl.boot_id === nextControl.boot_id &&
-        (nextControl.seen_at_ms < priorControl.seen_at_ms || nextControl.state_at_ms < priorControl.state_at_ms ||
+    const priorControl = this.sample?.control;
+    const nextControl = latest.control;
+    if (priorControl && nextControl && (nextControl.seen_at_ms < priorControl.seen_at_ms || (priorControl.boot_id === nextControl.boot_id &&
+        (nextControl.state_at_ms < priorControl.state_at_ms ||
           (nextControl.connection_id === priorControl.connection_id && nextControl.poll_seq !== undefined &&
-            priorControl.poll_seq !== undefined && nextControl.poll_seq < priorControl.poll_seq))) return false;
+            priorControl.poll_seq !== undefined && nextControl.poll_seq < priorControl.poll_seq))))) return false;
     this.online = true;
-    if (reading?.boot_id !== this.confirmedControl?.boot_id) this.confirmedControl = undefined;
-    if (latest.reading && latest.control &&
-        (!this.confirmedControl || latest.control.state_at_ms >= this.confirmedControl.state_at_ms)) {
-      this.confirmedControl = latest.control;
+    if (nextControl) {
+      this.confirmedControl = nextControl;
+    } else if (reading?.boot_id !== this.confirmedControl?.boot_id) {
+      this.confirmedControl = undefined;
     }
+    this.discardTelemetry = regressed;
+    if (reading && !regressed) this.lastAcceptedReading = reading;
     this.sample = latest;
     this.observedAt = now;
     this.responseLatencyMs = responseLatencyMs;
@@ -126,7 +139,7 @@ export class DeviceState {
 
   controls(now: number) {
     // Sensor telemetry and the authenticated controller heartbeat have independent lifetimes.
-    if (this.online !== true || !this.sample?.reading || !this.sample.control) return null;
+    if (this.online !== true || !this.sample?.control) return null;
     const serverTime = this.sample.serverTime + Math.max(0, now - this.observedAt);
     const link = this.sample.control;
     if (serverTime + this.responseLatencyMs + 1_500 >= link.valid_until_ms) return null;
@@ -135,7 +148,7 @@ export class DeviceState {
 
   settingConflict(field: ControlField, link: ControlPresence) {
     const reading = this.sample?.reading;
-    if (!reading || reading.timestamp_ms <= link.state_at_ms) return false;
+    if (this.discardTelemetry || !reading || reading.boot_id !== link.boot_id || reading.timestamp_ms <= link.state_at_ms) return false;
     const fields: ControlField[] = field === "do_min" || field === "do_max" ? ["do_min", "do_max"] : [field];
     return fields.some((key) => !sameControlValue(reading[key], link.state[key]));
   }
@@ -154,8 +167,10 @@ export class DeviceState {
   view(now: number) {
     if (this.online === null) return { status: "checking", reading: null } as const;
     if (!this.online) return { status: "offline", reading: null } as const;
+    if (this.discardTelemetry) return { status: "stale", reading: null } as const;
     if (!this.sample?.reading) return { status: "checking", reading: null } as const;
-    const { serverTime, receivedAt, reading } = this.sample;
+    const { serverTime, receivedAt, reading, control } = this.sample;
+    if (control && control.boot_id !== reading.boot_id) return { status: "stale", reading: null } as const;
     const estimatedServerTime = serverTime + Math.max(0, now - this.observedAt);
     if (estimatedServerTime - receivedAt >= offlineAfterMs) return { status: "offline", reading: null } as const;
     if (estimatedServerTime - reading.timestamp_ms >= staleAfterMs) return { status: "stale", reading: null } as const;

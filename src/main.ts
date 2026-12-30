@@ -76,7 +76,8 @@ function renderControlStatus(session: DashboardSession, connection: ReturnType<D
   status.dataset.state = connection;
   status.dataset.pending = session.commandPending ? session.commandPending.field : "";
   status.textContent = {
-    checking: session.readFailed ? "Offline • HTTPS connection unavailable" : "Waiting for ESP32 telemetry",
+    checking: session.readFailed ? "Offline • HTTPS connection unavailable" : control
+      ? "Sensor telemetry unavailable • ESP32 control link active" : "Waiting for ESP32 telemetry",
     offline: session.readFailed ? "Offline • HTTPS connection unavailable" : control
       ? "Stale data • Waiting for fresh ESP32 telemetry" : "Offline • ESP32 has stopped reporting",
     stale: "Stale data • Waiting for fresh ESP32 telemetry",
@@ -263,14 +264,15 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
           session.device.accept(latest, receivedAt, receivedAt - started);
           if (!session.device.isCurrent(latest)) continue;
           session.readFailed = false;
-          if (latest.reading && latest.reading.boot_id !== shown.boot_id) {
+          const newestBoot = latest.control?.boot_id ?? latest.reading?.boot_id;
+          if (newestBoot && newestBoot !== shown.boot_id) {
             tell("ESP32 restarted. Review the current state and press again"); return;
           }
           link = session.device.controls(receivedAt);
           if (link) { session.commandRefreshRequired = false; break; }
           // Allow a near-expiry heartbeat time to renew before the final read.
           // This does not authorize a command or extend the old lease.
-          if (latest.reading && latest.control) retryDelay = Math.max(2000,
+          if (latest.control) retryDelay = Math.max(2000,
             Math.min(5000, latest.control.valid_until_ms - latest.serverTime));
         } catch (error) {
           if (readinessSignal.aborted || active !== session || session.commandPending !== pendingCommand) break;
@@ -440,7 +442,7 @@ async function poll(session: DashboardSession) {
     const latest = await session.api.latest(session.credentials.token, session.deviceId, request.signal);
     if (active !== session || request.signal.aborted) return;
     session.nextPoll = pollIntervalMs;
-    const control = latest.reading ? latest.control : undefined;
+    const control = latest.control;
     console.info("Bench latest", control ? { boot_id: control.boot_id, connection_id: control.connection_id,
       poll_seq: control.poll_seq, seen_at_ms: control.seen_at_ms, server_time_ms: latest.serverTime } :
       { control: "absent", server_time_ms: latest.serverTime });

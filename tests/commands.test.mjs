@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runtime, when } from "./apps-script-runtime.mjs";
-import { deviceId, fakeDeviceToken } from "./fixtures.mjs";
+import { deviceId, fakeDeviceToken, telemetry } from "./fixtures.mjs";
 
 const contract = JSON.parse(readFileSync(new URL("../https-command-contract-v1.json", import.meta.url), "utf8"));
 const identity = { device_id: deviceId, command_protocol_version: 1 };
@@ -94,7 +94,7 @@ test("all six settings retain their ID and original deadline on redelivery and r
   assert.equal(app.metrics.sheetOpens, 0);
 });
 
-test("controller-specific safety rejection reasons pass through unchanged and STOP remains deliverable", () => {
+test("measured safety and legacy controller rejection reasons pass through unchanged and STOP remains deliverable", () => {
   const { state, enable, advance, request, submit, poll, status, ack } = scenario();
   enable();
   state.alarm_active = true;
@@ -388,4 +388,23 @@ test("STOP retains priority when a burst fills the command journal without repla
   assert.equal(submit(first).error,"STOP_PRIORITY");
   assert.equal(poll().command,null);
   assert.equal(ledger.count,0);
+});
+
+test("authenticated control presence does not require sensor telemetry or a matching history boot", () => {
+  const { app, enable, poll, request, submit, token, advance } = scenario();
+  app.context.setupEEEM12();
+  enable();
+  assert.equal(poll({ state: { ...contract.state, alarm_active: true } }).ok, true);
+  const latest = () => app.post({ action: "latest", session_token: token });
+  assert.equal(latest().reading, null);
+  assert.equal(latest().control.boot_id, link.boot_id);
+  assert.equal(app.sensor("old-sensors", telemetry(when, { boot_id: "old-boot" })).ok, true);
+  assert.equal(latest().reading, null, "previous-boot sensor readings are hidden");
+  assert.equal(latest().control.boot_id, link.boot_id);
+  assert.equal(submit({ ...request(), boot_id: "old-boot" }).error, "DEVICE_OFFLINE");
+  assert.equal(submit({ ...request(), connection_id: "old-link" }).error, "DEVICE_OFFLINE");
+  assert.equal(submit().command.status, "queued");
+  assert.equal(app.post({ action: "latest" }).error, "SESSION_INVALID");
+  advance(28000);
+  assert.equal(latest().control, undefined);
 });

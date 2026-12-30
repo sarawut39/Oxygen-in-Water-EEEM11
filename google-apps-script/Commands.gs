@@ -18,6 +18,8 @@ const COMMAND_REPLAY_KEEP_MS = 100000; // ID acceptance is 90s + 5s future toler
 const COMMAND_NORMAL_BYTES = 7000;
 const COMMAND_STOP_BYTES = 8000; // reserve space for the terminal ACK below 9 KB.
 const COMMAND_DAY_MS = 86400000;
+// Historical communication-error reason codes are valid only as an older
+// device's reported ACK. Server submission/dispatch uses no sensor permissives.
 const DEVICE_REASONS = ["ALARM_ACTIVE", "MODE_REQUIRED", "SYSTEM_STOPPED", "INVALID_STATE",
   "INVALID_VALUE", "EEPROM_FAILURE", "STATE_CONFLICT", "READBACK_MISMATCH", "STOP_PRIORITY",
   "DO_SAFETY_LOW", "PRESSURE_LOW", "PRESSURE_HIGH", "SENSOR_DISCONNECTED", "PZEM_ERROR",

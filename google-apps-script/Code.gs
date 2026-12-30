@@ -86,9 +86,11 @@ function doPost(e) {
         const row = latestTelemetry_(props, now);
         const serverTime = Date.now();
         const control = commandPresence_(serverTime);
-        const reading = row ? readingFromRow_(row) : null;
-        return json_({ ok: true, server_time_ms: serverTime, received_at_ms: row ? row[1] : null, reading,
-          ...(control && reading && control.boot_id === reading.boot_id ? { control } : {}) });
+        // A valid authenticated command heartbeat is independent of sensor history.
+        // Previous-boot telemetry cannot stand in for current actuator state.
+        const currentRow = row && (!control || row[3] === control.boot_id) ? row : null;
+        return json_({ ok: true, server_time_ms: serverTime, received_at_ms: currentRow ? currentRow[1] : null,
+          reading: currentRow ? readingFromRow_(currentRow) : null, ...(control ? { control } : {}) });
       }
       if (action === "history") {
         if (!HISTORY_PERIODS.includes(body.seconds)) fail_("INVALID_PERIOD");

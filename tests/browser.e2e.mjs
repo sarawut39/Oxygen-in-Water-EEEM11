@@ -676,10 +676,11 @@ for (const currentFirmware of [true, false]) {
 }
 
 for (const [alarm, doValue, runRejection] of [
-  ["SENSOR_DISCONNECT", null, "SENSOR_DISCONNECTED"],
-  ["ALL_SENSOR_ERRORS", null, "SENSOR_DISCONNECTED"],
-  ["DO_HIGH", 9, "ALARM_ACTIVE"], // Older ESP32 firmware reports the aggregate alarm.
-  ["DO_LOW", 2.5, "DO_SAFETY_LOW"],
+  ["SENSOR_DISCONNECT", null, null],
+  ["ALL_SENSOR_ERRORS", null, null],
+  ["DO_HIGH", 9, null],
+  ["DO_LOW", 2.5, null],
+  ["PRESSURE_HIGH", 6.5, "PRESSURE_HIGH"],
 ]) {
   test(`all six controls reach the controller during ${alarm}, with authoritative ACK and STOP`, { timeout: 50000 }, async () => {
     await scenario(async ({ page, app, login, now, advance, calls }) => {
@@ -687,7 +688,7 @@ for (const [alarm, doValue, runRejection] of [
         ph: null, temperature_c: null, pressure_bar: null, voltage_v: null,
         current_a: null, power_w: null, energy_kwh: null, line_frequency_hz: null, power_factor: null,
       } : {};
-      const reading = telemetry(now(), { ...unavailable, do_mg_l: doValue, system_enabled: true, mode_auto: false, vfd_manual: true });
+      const reading = telemetry(now(), { ...unavailable, ...(alarm === "PRESSURE_HIGH" ? { pressure_bar: 9 } : {}), do_mg_l: doValue, system_enabled: true, mode_auto: false, vfd_manual: true });
       const state = { ...reading, alarm_active: true };
       assert.equal(app.sensor("safety-sample", reading).ok, true);
       assert.equal(app.post({ action: "device-alarm", device_token: fakeDeviceToken(), record_id: "active-alarm",
@@ -703,11 +704,11 @@ for (const [alarm, doValue, runRejection] of [
       await login();
       const cases = [
         ["manual", "vfd_manual", false, "ON", "OFF"],
-        ["manual", "vfd_manual", true, "OFF", "OFF", runRejection],
+        ["manual", "vfd_manual", true, "OFF", runRejection ? "OFF" : "ON", runRejection],
         ["system", "system_enabled", false, "ON", "OFF"],
         ["manual", "vfd_manual", true, "OFF", "OFF", "SYSTEM_STOPPED"],
         ["mode", "mode_auto", true, "Manual", "Auto"],
-        ["system", "system_enabled", true, "OFF", "OFF", runRejection],
+        ["system", "system_enabled", true, "OFF", runRejection ? "OFF" : "ON", runRejection],
         ["mode", "mode_auto", false, "Auto", "Manual"],
         ["hz", "freq_select", 60, "50 Hz", "60 Hz"],
         ["hz", "freq_select", 50, "60 Hz", "50 Hz"],
@@ -731,7 +732,10 @@ for (const [alarm, doValue, runRejection] of [
         const command = poll().command;
         assert.equal(command.field, field);
         assert.equal(command.value, value);
-        if (!reason) state[field] = value;
+        if (!reason) {
+          state[field] = value;
+          if (field === "mode_auto" || (field === "system_enabled" && !value)) state.vfd_manual = false;
+        }
         const ack = app.post({ ...device, action: "device-command-ack", command_id: command.command_id,
           status: reason ? "rejected" : "applied", ...(reason ? { reason } : {}),
           timestamp_ms: now(), executed_at_ms: now(), state });
@@ -752,11 +756,19 @@ for (const [alarm, doValue, runRejection] of [
   });
 }
 
-test("V3 monitoring alarm and null DO never disable the six controls", { timeout: 50000 }, async () => {
+for (const [fault, fields] of Object.entries({
+  DO: { do_mg_l: null }, pH: { ph: null }, Pressure: { pressure_bar: null },
+  DS18B20: { temperature_c: null }, PZEM: { voltage_v: null, current_a: null, power_w: null,
+    energy_kwh: null, line_frequency_hz: null, power_factor: null },
+  All: { do_mg_l: null, ph: null, pressure_bar: null, temperature_c: null, voltage_v: null, current_a: null,
+    power_w: null, energy_kwh: null, line_frequency_hz: null, power_factor: null },
+  NoTelemetry: {}, PreviousBoot: {},
+})) for (const auto of [false, true]) test(`V3 monitoring alarm with ${fault} in ${auto ? "Auto" : "Manual"} never disables mode-permitted controls`, { timeout: 50000 }, async () => {
   await scenario(async ({ page, app, login, now, advance, calls }) => {
-    const reading = telemetry(now(), { do_mg_l: null, mode_auto: false, system_enabled: false, vfd_manual: false });
+    const reading = telemetry(now(), { ...fields, mode_auto: auto, system_enabled: false, vfd_manual: false });
     const state = { ...reading, alarm_active: true };
-    assert.equal(app.sensor("monitoring-fault", reading).ok, true);
+    if (fault !== "NoTelemetry") assert.equal(app.sensor("monitoring-fault",
+      fault === "PreviousBoot" ? { ...reading, boot_id: "previous-boot" } : reading).ok, true);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
     const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
       boot_id: state.boot_id, connection_id: "monitoring-fault-link" };
@@ -766,7 +778,14 @@ test("V3 monitoring alarm and null DO never disable the six controls", { timeout
     await page.goto(pageUrl);
     await login();
     await expect(page.locator("#active-alarms")).toHaveText("(Alarm active)");
-    const cases = [
+    if (auto) {
+      await expect(page.locator("#manual")).toBeDisabled();
+      await expect(page.locator("#hz")).toBeDisabled();
+    }
+    const cases = auto ? [
+      ["system", "system_enabled", true], ["limit-min", "do_min", 4.6], ["limit-max", "do_max", 8.6],
+      ["system", "system_enabled", false], ["mode", "mode_auto", false],
+    ] : [
       ["system", "system_enabled", true], ["manual", "vfd_manual", true],
       ["hz", "freq_select", 60], ["limit-min", "do_min", 4.5], ["limit-max", "do_max", 8.5],
       ["manual", "vfd_manual", false], ["system", "system_enabled", false],
@@ -780,7 +799,8 @@ test("V3 monitoring alarm and null DO never disable the six controls", { timeout
         await input.fill(String(value));
         await input.press("Enter");
       } else await input.click();
-      assert.equal((await (await pending).json()).command.status, "queued");
+      const response = await (await pending).json();
+      assert.equal(response.command?.status, "queued", `${fault} ${field}: ${JSON.stringify(response)}`);
       const delivery = poll().command;
       assert.equal(delivery.field, field);
       assert.equal(delivery.value, value);
@@ -790,6 +810,10 @@ test("V3 monitoring alarm and null DO never disable the six controls", { timeout
         status: "applied", timestamp_ms: now(), executed_at_ms: now(), state }).status, "applied");
       await expect(page.locator("#status")).toContainText("Command confirmed by ESP32");
       await expect(page.locator("#active-alarms")).toHaveText("(Alarm active)");
+      if (state.mode_auto) {
+        await expect(page.locator("#manual")).toBeDisabled();
+        await expect(page.locator("#hz")).toBeDisabled();
+      }
       assert.equal(poll().command, null);
       advance(100);
     }
@@ -797,9 +821,9 @@ test("V3 monitoring alarm and null DO never disable the six controls", { timeout
   });
 });
 
-test("manual system arming with a disconnected sensor accepts START, rejects VFD ON, and accepts STOP", async () => {
+test("manual system arming with a measured pressure hazard accepts START, rejects VFD ON, and accepts STOP", async () => {
   await scenario(async ({ page, app, login, now, advance, calls }) => {
-    const reading = telemetry(now(), { do_mg_l: null, mode_auto: false });
+    const reading = telemetry(now(), { do_mg_l: null, pressure_bar: 9, mode_auto: false });
     const state = { ...reading, alarm_active: true };
     assert.equal(app.sensor("manual-arming", reading).ok, true);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
@@ -811,7 +835,7 @@ test("manual system arming with a disconnected sensor accepts START, rejects VFD
     await page.goto(pageUrl);
     await login();
     for (const [id, field, value, reason] of [
-      ["system", "system_enabled", true], ["manual", "vfd_manual", true, "SENSOR_DISCONNECTED"],
+      ["system", "system_enabled", true], ["manual", "vfd_manual", true, "PRESSURE_HIGH"],
       ["system", "system_enabled", false],
     ]) {
       await expect(page.locator("#status")).toContainText("Live");
@@ -840,7 +864,7 @@ test("manual system arming with a disconnected sensor accepts START, rejects VFD
 
 test("current controller can arm Manual while safety blocks VFD RUN, then confirms STOP", async () => {
   await scenario(async ({ page, app, login, now, advance, calls }) => {
-    const reading = telemetry(now(), { do_mg_l: null, system_enabled: false, mode_auto: false, vfd_manual: false });
+    const reading = telemetry(now(), { do_mg_l: null, pressure_bar: 9, system_enabled: false, mode_auto: false, vfd_manual: false });
     const state = { ...reading, alarm_active: true };
     assert.equal(app.sensor("manual-arm", reading).ok, true);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
@@ -853,7 +877,7 @@ test("current controller can arm Manual while safety blocks VFD RUN, then confir
     await login();
     for (const [id, field, value, reason, displayed] of [
       ["system", "system_enabled", true, null, "ON"],
-      ["manual", "vfd_manual", true, "SENSOR_DISCONNECTED", "OFF"],
+      ["manual", "vfd_manual", true, "PRESSURE_HIGH", "OFF"],
       ["system", "system_enabled", false, null, "OFF"],
     ]) {
       const control = page.locator("#" + id);
@@ -1143,7 +1167,7 @@ test("readiness refresh waits for a renewed heartbeat before issuing a single co
   let server, device, state, heartbeat, reads = 0;
   await scenario(async ({ page, app, login, now, calls }) => {
     server = app;
-    state = { ...telemetry(now()), alarm_active: true };
+    state = { ...telemetry(now(), { pressure_bar: 9 }), alarm_active: true };
     assert.equal(app.sensor("readiness-recovery", state).ok, true);
     app.props.set("COMMAND_CONTROL_ENABLED", "true");
     device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
@@ -1161,8 +1185,8 @@ test("readiness refresh waits for a renewed heartbeat before issuing a single co
     assert.equal(delivery.field, "system_enabled");
     assert.equal(delivery.value, true);
     assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
-      status: "rejected", reason: "SENSOR_DISCONNECTED", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
-    await expect(page.locator("#status")).toContainText("(SENSOR_DISCONNECTED)");
+      status: "rejected", reason: "PRESSURE_HIGH", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
+    await expect(page.locator("#status")).toContainText("(PRESSURE_HIGH)");
     await expect(page.locator("#system")).toHaveText("OFF");
     assert.equal(calls.filter(action => action === "command-submit").length, 1);
   }, { override: request => {
@@ -1234,7 +1258,7 @@ test("a replacement boot requires a fresh user click and automatically restores 
     await page.goto(pageUrl); await login();
     await expect(page.locator("#system")).toHaveText("OFF");
     advance(1000);
-    state = { ...telemetry(now(), { boot_id: "replacement-boot" }), alarm_active: true };
+    state = { ...telemetry(now(), { boot_id: "replacement-boot", pressure_bar: 0.1 }), alarm_active: true };
     const device = { command_protocol_version: 1, device_id: config.deviceId, device_token: fakeDeviceToken(),
       boot_id: state.boot_id, connection_id: "replacement-link" };
     let seq = 0;
@@ -1252,8 +1276,8 @@ test("a replacement boot requires a fresh user click and automatically restores 
     assert.equal(delivery.boot_id, state.boot_id);
     assert.equal(delivery.connection_id, device.connection_id);
     assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
-      status: "rejected", reason: "DO_SAFETY_LOW", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
-    await expect(page.locator("#status")).toContainText("(DO_SAFETY_LOW)");
+      status: "rejected", reason: "PRESSURE_LOW", timestamp_ms: now(), executed_at_ms: now(), state }).status, "rejected");
+    await expect(page.locator("#status")).toContainText("(PRESSURE_LOW)");
     assert.equal(calls.filter(action => action === "command-submit").length, 1);
   });
 });
@@ -1429,13 +1453,13 @@ test("stale sensor telemetry with a fresh matching heartbeat keeps all mode-perm
     await expect(page.locator("#system")).toHaveText("ON");
     await expect(page.locator("#active-alarms")).toHaveText("(Alarm active)");
     const cases = [
-      ["manual", "vfd_manual", true, "OFF", "OFF", "SENSOR_DISCONNECTED"],
+      ["manual", "vfd_manual", true, "OFF", "ON"],
       ["hz", "freq_select", 60, "50 Hz", "60 Hz"],
       ["limit-min", "do_min", 4.5, "4", "4.5"],
       ["limit-max", "do_max", 8.5, "8", "8.5"],
       ["mode", "mode_auto", true, "Manual", "Auto"],
       ["system", "system_enabled", false, "ON", "OFF"],
-      ["system", "system_enabled", true, "OFF", "OFF", "SENSOR_DISCONNECTED"],
+      ["system", "system_enabled", true, "OFF", "ON"],
       ["mode", "mode_auto", false, "Auto", "Manual"],
     ];
     let count = 0;
@@ -1452,7 +1476,10 @@ test("stale sensor telemetry with a fresh matching heartbeat keeps all mode-perm
       const delivery = poll().command;
       assert.equal(delivery.field, field);
       assert.equal(delivery.value, value);
-      if (!reason) state[field] = value;
+      if (!reason) {
+        state[field] = value;
+        if (field === "mode_auto" || (field === "system_enabled" && !value)) state.vfd_manual = false;
+      }
       const status = reason ? "rejected" : "applied";
       assert.equal(app.post({ ...device, action: "device-command-ack", command_id: delivery.command_id,
         status, ...(reason ? { reason } : {}), timestamp_ms: now(), executed_at_ms: now(), state }).status, status);
