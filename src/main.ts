@@ -10,6 +10,7 @@ type DashboardSession = {
   credentials: Session;
   deviceId: string;
   device: DeviceState;
+  lastConfirmedControl?: NonNullable<ReturnType<DeviceState["controls"]>>;
   lifetime: AbortController;
   pollTimer?: ReturnType<typeof setTimeout>;
   pending?: AbortController;
@@ -59,12 +60,25 @@ function updateDashboard() {
   const view = session.device.view(now);
   renderControlStatus(session, view.status);
   const confirmed = session.device.display(view.reading, now);
+  const liveControl = session.device.controls(now);
+
+  if (liveControl) session.lastConfirmedControl = liveControl;
+
+  const staleControl = !confirmed && !session.networkOffline ? session.lastConfirmedControl : undefined;
+
+  const displayed = confirmed ?? (staleControl
+    ? { ...staleControl.state, boot_id: staleControl.boot_id }
+    : null);
+
+  if (staleControl) {
+    el("status").textContent += " | Last confirmed control state (STALE)";
+  }
   const manualDisabled = confirmed?.mode_auto === true || session.commandPending?.field === "mode_auto" ||
     (!!session.commandRefreshRequired && !session.commandPending);
   for (const control of controlInputs) {
-    control.disabled = (control.id === "manual" || control.id === "hz") && manualDisabled;
+    control.disabled = (!!staleControl && control.id.startsWith("slider-")) || ((control.id === "manual" || control.id === "hz") && manualDisabled);
   }
-  render(confirmed);
+  render(displayed);
   el("clock").textContent = time.format(Date.now()) + " ICT";
 }
 
