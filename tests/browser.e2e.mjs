@@ -15,7 +15,7 @@ let pageUrl;
 
 before(async () => {
   // Exercise the current source directly, without producing release artifacts.
-  server = await createServer({ server: { host: "127.0.0.1", port: 0, open: false } });
+  server = await createServer({ server: { host: "127.0.0.1", port: 0, open: false, watch: null } });
   await server.listen();
   pageUrl = "http://127.0.0.1:" + server.httpServer.address().port + server.config.base;
   browser = await chromium.launch({ executablePath: process.env.EEEM12_BROWSER_EXE });
@@ -712,8 +712,8 @@ for (const [alarm, doValue, runRejection] of [
         ["mode", "mode_auto", false, "Auto", "Manual"],
         ["hz", "freq_select", 60, "50 Hz", "60 Hz"],
         ["hz", "freq_select", 50, "60 Hz", "50 Hz"],
-        ["limit-min", "do_min", 4.5, "4", "4.5"],
-        ["limit-max", "do_max", 8.5, "8", "8.5"],
+        ["limit-min", "do_min", 4.15, "4", "4.15"],
+        ["limit-max", "do_max", 8.25, "8", "8.25"],
       ];
       let count = 0;
       for (const [id, field, value, previous, current, reason] of cases) {
@@ -1495,5 +1495,128 @@ test("stale sensor telemetry with a fresh matching heartbeat keeps all mode-perm
       assert.equal(poll().command, null);
       advance(100);
     }
+  });
+});
+
+test("rapid Manual settings suppress repeated toggles and queue independent and superseding absolute settings", async () => {
+  await scenario(async ({ page, app, now, advance, login, calls }) => {
+    const state = { ...telemetry(now(), { mode_auto:false }), alarm_active:true };
+    app.sensor("rapid-controls",state);
+    app.props.set("COMMAND_CONTROL_ENABLED","true");
+    const device = { command_protocol_version:1, device_id:config.deviceId, device_token:fakeDeviceToken(),
+      boot_id:state.boot_id, connection_id:"rapid-controls" };
+    let seq=0;
+    const poll=()=>app.post({...device,action:"device-command-poll",timestamp_ms:now(),poll_seq:seq++,state});
+    const submit=async (action) => {
+      const pending=page.waitForResponse(response=>response.request().postDataJSON()?.action==="command-submit");
+      await action();
+      const reply=await (await pending).json();
+      assert.equal(reply.command?.status,"queued",JSON.stringify(reply));
+      return reply.command;
+    };
+    poll();
+    await page.goto(pageUrl);
+    await login();
+    await expect(page.locator("#hz")).toBeEnabled();
+    const frequency=await submit(()=>page.locator("#hz").click());
+    await page.locator("#hz").click();
+    assert.equal(calls.filter(action=>action==="command-submit").length,1);
+    const changeMin=async value=>{
+      await page.locator("#limit-min").fill(String(value));
+      await page.locator("#limit-min").press("Enter");
+    };
+    advance(10);
+    const first=await submit(()=>changeMin(5));
+    advance(10);
+    const second=await submit(()=>changeMin(5.5));
+    const ledger=app.context.commandItems_(app.context.PropertiesService.getScriptProperties());
+    assert.equal(ledger.items.find(item=>item.command_id===first.command_id).reason,"SUPERSEDED");
+    for(const [expected,field,value] of [[frequency,"freq_select",60],[second,"do_min",5.5]]) {
+      const delivery=poll().command;
+      assert.equal(delivery.command_id,expected.command_id);
+      state[field]=value;
+      assert.equal(app.post({...device,action:"device-command-ack",command_id:delivery.command_id,
+        status:"applied",timestamp_ms:now(),executed_at_ms:now(),state}).status,"applied");
+    }
+    await expect(page.locator("#status")).toContainText("confirmed by ESP32 state readback");
+    await expect(page.locator("#hz")).toHaveText("60 Hz");
+    await expect(page.locator("#limit-min")).toHaveValue("5.5");
+    assert.equal(poll().command,null);
+    assert.equal(calls.filter(action=>action==="command-submit").length,3);
+  });
+});
+
+
+test("Rapid Auto then ON queues both commands in order", async () => {
+  await scenario(async ({ page, app, now, advance, login, calls }) => {
+    const state = { ...telemetry(now(), {
+      system_enabled: false, mode_auto: false,
+      vfd_manual: false, motor_running: false, valve_open: false
+    }), alarm_active: true };
+
+    assert.equal(app.sensor("rapid-auto-on", state).ok, true);
+    app.props.set("COMMAND_CONTROL_ENABLED", "true");
+
+    const device = {
+      command_protocol_version: 1,
+      device_id: config.deviceId,
+      device_token: fakeDeviceToken(),
+      boot_id: state.boot_id,
+      connection_id: "rapid-auto-on"
+    };
+
+    let seq = 0;
+    const poll = () => app.post({ ...device,
+      action: "device-command-poll", timestamp_ms: now(),
+      poll_seq: seq++, state
+    });
+
+    const submit = async (id) => {
+      const pending = page.waitForResponse(
+        r => r.request().postDataJSON()?.action === "command-submit",
+        { timeout: 10000 }
+      );
+      await page.locator("#" + id).click();
+      const reply = await (await pending).json();
+      assert.equal(reply.command?.status, "queued", JSON.stringify(reply));
+      return reply.command;
+    };
+
+    assert.equal(poll().ok, true);
+    await page.goto(pageUrl);
+    await login();
+
+    await expect(page.locator("#mode")).toHaveText("Manual");
+    await expect(page.locator("#system")).toHaveText("OFF");
+
+    const auto = await submit("mode");
+    advance(10);
+    const start = await submit("system");
+
+    assert.notEqual(auto.command_id, start.command_id);
+
+    for (const [expected, field, value] of [
+      [auto, "mode_auto", true],
+      [start, "system_enabled", true]
+    ]) {
+      const delivered = poll().command;
+      assert.equal(delivered.command_id, expected.command_id);
+      assert.equal(delivered.field, field);
+      assert.equal(delivered.value, value);
+      state[delivered.field] = delivered.value;
+
+      assert.equal(app.post({ ...device,
+        action: "device-command-ack",
+        command_id: delivered.command_id,
+        status: "applied", timestamp_ms: now(),
+        executed_at_ms: now(), state
+      }).status, "applied");
+    }
+
+    await expect(page.locator("#mode")).toHaveText("Auto");
+    await expect(page.locator("#system")).toHaveText("ON");
+
+    assert.equal(poll().command, null);
+    assert.equal(calls.filter(x => x === "command-submit").length, 2);
   });
 });

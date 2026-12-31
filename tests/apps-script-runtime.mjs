@@ -19,6 +19,8 @@ export const when = 1796947200000;
 export function runtime({
   clock = () => when,
   websitePassword = fakeWebsitePassword(),
+  commandSource = commandsSource,
+  cacheStore = new Map(),
 } = {}) {
   let offset = 0;
   let locked = false;
@@ -30,7 +32,7 @@ export function runtime({
   ]);
   const metrics = { reads: 0, writes: 0, sheetOpens: 0, lockedSheetOpens: 0 };
   const diagnostics = [];
-  const cache = new Map();
+  const cache = cacheStore;
   const sheets = new Map();
   const triggers = [];
   const properties = {
@@ -142,7 +144,7 @@ export function runtime({
   });
   runInContext(kdfSource, context);
   runInContext(source, context);
-  runInContext(commandsSource, context);
+  runInContext(commandSource, context);
   function post(body, type = "text/plain;charset=UTF-8") {
     return context.doPost({ postData: { contents: JSON.stringify(body), type } });
   }

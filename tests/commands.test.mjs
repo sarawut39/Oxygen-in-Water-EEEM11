@@ -68,7 +68,9 @@ test("all six settings retain their ID and original deadline on redelivery and r
     assert.ok(Object.hasOwn(contract.fields, field));
     assert.equal(submit(entry).command.status, "queued");
     assert.equal(submit(entry).command.status, "queued");
-    assert.equal(submit(request(field, value)).error, "COMMAND_BUSY");
+    const duplicate = request(field, value);
+    assert.equal(submit(duplicate).command.duplicate_of, entry.command_id);
+    assert.equal(status(duplicate.command_id).duplicate_of, entry.command_id);
     const command = poll().command;
     assert.equal(command.command_id, entry.command_id);
     assert.equal(command.expected, state[field]);
@@ -90,7 +92,7 @@ test("all six settings retain their ID and original deadline on redelivery and r
   }
   const anotherUser = app.login().session_token;
   const ledger = JSON.parse(app.props.get("EEEM12_COMMANDS_V1"));
-  assert.equal(status(ledger.items[0].command_id, anotherUser), null);
+  assert.equal(status(app.context.unpackCommand_(ledger.items[0], ledger).command_id, anotherUser), null);
   assert.equal(app.metrics.sheetOpens, 0);
 });
 
@@ -161,7 +163,7 @@ test("command ledger bounds normal daily acceptance and reserves STOP after the 
   const { app, enable, advance, poll, request, state, submit, ack } = scenario();
   enable(); poll();
   let first;
-  for (let i = 0; i < 180; i++) {
+  for (let i = 0; i < 270; i++) {
     const entry = request("mode_auto", !state.mode_auto);
     first ??= entry;
     assert.equal(submit(entry).command.status, "queued");
@@ -184,7 +186,7 @@ test("command ledger bounds normal daily acceptance and reserves STOP after the 
     assert.equal(submit(entry).command.status, "applied");
     advance(30000); poll();
   }
-  assert.equal(JSON.parse(app.props.get("EEEM12_COMMANDS_V1")).count, 180);
+  assert.equal(JSON.parse(app.props.get("EEEM12_COMMANDS_V1")).count, 270);
   assert.equal(submit(request("mode_auto", !state.mode_auto)).error, "COMMAND_LIMIT");
 });
 
@@ -233,7 +235,7 @@ test("Offline, reboot, reconnection and revoked sessions discard queued commands
     const reconnect = poll(fields);
     assert.equal(reconnect.command, null);
     if (!logout) assert.equal(status(entry.command_id).status, "cancelled");
-    else assert.equal(JSON.parse(app.props.get("EEEM12_COMMANDS_V1")).items[0].reason, "SESSION_REVOKED");
+    else assert.equal(app.context.commandItems_(app.context.PropertiesService.getScriptProperties()).items[0].reason, "SESSION_REVOKED");
   }
 });
 
@@ -372,7 +374,7 @@ test("STOP retains priority when a burst fills the command journal without repla
   const {app, enable, advance, poll, request, state, submit, ack} = scenario();
   enable(); poll();
   let first;
-  for (let i=0;i<30;i++) {
+  for (let i=0;i<50;i++) {
     const stop=request("system_enabled",false);
     first ??= stop;
     assert.equal(submit(stop).command?.status,"queued");
@@ -381,10 +383,11 @@ test("STOP retains priority when a burst fills the command journal without repla
     state.system_enabled=false;
     assert.equal(ack(command).status,"applied");
     assert.ok(app.props.get("EEEM12_COMMANDS_V1").length<9000);
-    advance(500);poll();
+    advance(100);poll();
   }
   const ledger=JSON.parse(app.props.get("EEEM12_COMMANDS_V1"));
-  assert.ok(ledger.retired_stop_ids.includes(first.command_id));
+  assert.ok(ledger.retired_stop_ids.includes(first.command_id) ||
+    Number(first.command_id.slice(0,13)) <= ledger.retired_stop_before_ms);
   assert.equal(submit(first).error,"STOP_PRIORITY");
   assert.equal(poll().command,null);
   assert.equal(ledger.count,0);
@@ -407,4 +410,242 @@ test("authenticated control presence does not require sensor telemetry or a matc
   assert.equal(app.post({ action: "latest" }).error, "SESSION_INVALID");
   advance(28000);
   assert.equal(latest().control, undefined);
+});
+
+for (const interval of [100, 250, 500, 1000]) {
+  test(`command stress ${interval}ms, 1000 submissions under simultaneous monitoring alarm`, () => {
+    const { app, state, enable, advance, request, submit, poll, status, ack } = scenario();
+    enable();
+    state.alarm_active = true;
+    assert.equal(poll().ok, true);
+    const counts = {};
+    const accepted = new Map();
+    const aliases = new Map();
+    let nextPoll = 12000;
+    let applied = 0;
+    let cancelled = 0;
+    let expired = 0;
+    for (let i = 1; i <= 1000; i++) {
+      advance(interval);
+      const stop = i % 20 === 10;
+      const field = stop || i % 20 === 1 ? "system_enabled" : "do_min";
+      const value = stop ? false : field === "system_enabled" ? true : 5.5;
+      const entry = request(field, value);
+      const result = submit(entry);
+      const outcome = result.ok ? result.command.duplicate_of ? "duplicate" : "queued" : result.error;
+      counts[outcome] = (counts[outcome] || 0) + 1;
+      assert.ok(["queued", "duplicate", "COMMAND_BUSY", "COMMAND_LIMIT", "STOP_PRIORITY"].includes(outcome), outcome);
+      if (outcome === "queued") accepted.set(entry.command_id, entry);
+      if (outcome === "duplicate") aliases.set(entry.command_id, result.command.duplicate_of);
+      if (stop && !result.ok) assert.ok(["COMMAND_BUSY", "COMMAND_LIMIT"].includes(result.error));
+      if (i * interval >= nextPoll) {
+        const response = poll();
+        assert.equal(response.ok, true);
+        nextPoll += 12000;
+        if (response.command) {
+          const command = response.command;
+          state[command.field] = command.value;
+          const result = ack(command);
+          assert.equal(result.status, "applied");
+        }
+      }
+      for (const [id, original] of aliases) {
+        const result = status(id);
+        assert.ok(result, "duplicate result disappeared");
+        assert.equal(result.duplicate_of, original);
+        if (["applied","rejected","cancelled","expired","timed_out"].includes(result.status)) aliases.delete(id);
+      }
+      for (const [id] of accepted) {
+        const result = status(id);
+        assert.ok(result, "accepted command disappeared before a terminal outcome");
+        if (result.status === "applied") { applied++; accepted.delete(id); }
+        else if (result.status === "cancelled") {
+          assert.ok(["STOP_PRIORITY", "SUPERSEDED"].includes(result.reason));
+          cancelled++; accepted.delete(id);
+        } else if (["expired", "timed_out"].includes(result.status)) {
+          expired++; accepted.delete(id);
+        } else assert.ok(["queued", "dispatched"].includes(result.status), result.status);
+      }
+    }
+    advance(40000);
+    assert.equal(poll().ok, true);
+    for (const [id] of accepted) {
+      assert.ok(["expired", "timed_out"].includes(status(id).status));
+      expired++;
+    }
+    assert.equal(Object.values(counts).reduce((a, b) => a + b, 0), 1000);
+    assert.equal(counts.queued, applied + cancelled + expired);
+    assert.ok(applied > 0 && cancelled > 0 && counts.duplicate > 0);
+    const ledger = JSON.parse(app.props.get("EEEM12_COMMANDS_V1"));
+    assert.ok(ledger.items.length <= 65);
+    assert.ok(Buffer.byteLength(JSON.stringify(ledger)) < 9000);
+    console.info(`API STRESS ${interval}ms submissions=1000 ${JSON.stringify(counts)} applied=${applied} cancelled=${cancelled} expired=${expired}`);
+  });
+}
+
+test("queued configuration replacement cancels only the older unexecuted setting and retains replay identity", () => {
+  const {enable,poll,request,submit,status,advance,state,ack}=scenario();
+  enable(); poll();
+  const first=request("do_min",4.5); assert.equal(submit(first).command.status,"queued");
+  advance(1);
+  const second=request("do_min",5); assert.equal(submit(second).command.status,"queued");
+  assert.equal(status(first.command_id).reason,"SUPERSEDED");
+  assert.equal(submit(first).command.status,"cancelled");
+  const delivered=poll().command; assert.equal(delivered.command_id,second.command_id);
+  const next = request("do_min",5.5);
+  assert.equal(submit(next).command.status,"queued");
+  state.do_min=5; assert.equal(ack(delivered).status,"applied");
+});
+
+test("compact ledger supports more than twelve consecutive commands without sacrificing replay checks", () => {
+  const {app,enable,poll,request,submit,ack,state,status,advance}=scenario();
+  enable(); poll();
+  const entries=[];
+  for(let i=0;i<18;i++){
+    const entry=request("freq_select",state.freq_select===50?60:50);
+    assert.equal(submit(entry).command?.status,"queued");
+    const cmd=poll().command; state.freq_select=cmd.value;
+    assert.equal(ack(cmd).status,"applied"); entries.push(entry); advance(1);
+  }
+  assert.equal(status(entries[0].command_id).status,"applied");
+  assert.equal(submit(entries[0]).command.status,"applied");
+  assert.ok(app.props.get("EEEM12_COMMANDS_V1").length<9000);
+});
+
+test("independent queued commands proceed after an execution lease without inventing an ACK", () => {
+  const {enable,poll,request,submit,status,advance,state,ack}=scenario();
+  enable(); poll();
+  const first=request("freq_select",60);
+  assert.equal(submit(first).command.status,"queued");
+  const delivered=poll().command;
+  state.freq_select=60;
+  const at=when;
+  advance(1);
+  poll(); // reports the setting but does not prove who applied it
+  assert.equal(status(first.command_id).status,"dispatched");
+  const next=request("do_min",5);
+  assert.equal(submit(next).command.status,"queued");
+  assert.equal(poll().command,null,"previous execution lease is still live");
+  advance(8000);
+  const nextDelivery=poll().command;
+  assert.equal(nextDelivery.command_id,next.command_id);
+  state.do_min=5;
+  assert.equal(ack(nextDelivery).status,"applied");
+  assert.equal(ack(delivered,{executed_at_ms:at,timestamp_ms:at,state:{...state,do_min:4}}).status,"applied");
+  assert.equal(status(first.command_id).status,"applied");
+  assert.equal(status(next.command_id).status,"applied");
+});
+
+test("duplicates retain exact ID, original deadline, authentication and replay fences after cache loss", () => {
+  const {app,enable,poll,request,submit,status,advance,state,ack}=scenario();
+  enable(); poll();
+  const first=request("freq_select",60);
+  const queued=submit(first).command;
+  advance(1000);
+  const duplicate=request("freq_select",60);
+  const resolved=submit(duplicate).command;
+  assert.equal(resolved.command_id,duplicate.command_id);
+  assert.equal(resolved.duplicate_of,first.command_id);
+  assert.equal(resolved.expires_at_ms,queued.expires_at_ms);
+  const another=app.login().session_token;
+  assert.equal(status(duplicate.command_id,another),null);
+  assert.equal(submit({...duplicate,session_token:another}).error,"COMMAND_CONFLICT");
+  const bucket=app.context.commandAliasBucket_(app.context.PropertiesService.getScriptProperties(),duplicate.command_id);
+  app.context.CacheService.getScriptCache().remove(bucket.key);
+  assert.equal(submit(duplicate).command.duplicate_of,first.command_id);
+  assert.equal(submit({...duplicate,value:50}).error,"COMMAND_CONFLICT");
+  const delivery=poll().command;
+  assert.equal(delivery.command_id,first.command_id);
+  state.freq_select=60;
+  assert.equal(ack(delivery).status,"applied");
+  assert.equal(status(duplicate.command_id).status,"applied");
+  assert.equal(poll().command,null);
+  assert.equal(app.context.commandItems_(app.context.PropertiesService.getScriptProperties()).count,1);
+});
+
+test("STOP cancels all queued and dispatched START and setting intents, including aliases", () => {
+  const {enable,poll,request,submit,status,advance,state,ack}=scenario();
+  enable(); poll();
+  const start=request();
+  assert.equal(submit(start).command.status,"queued");
+  const delivered=poll().command;
+  advance(1);
+  const duplicate=request();
+  assert.equal(submit(duplicate).command.duplicate_of,start.command_id);
+  const mode=request("mode_auto",false);
+  assert.equal(submit(mode).command.status,"queued");
+  const freq=request("freq_select",60);
+  assert.equal(submit(freq).command.status,"queued");
+  advance(1);
+  const stop=request("system_enabled",false);
+  assert.equal(submit(stop).command.status,"queued");
+  for(const entry of [start,duplicate,mode,freq]) {
+    assert.equal(status(entry.command_id).status,"cancelled");
+    assert.equal(status(entry.command_id).reason,"STOP_PRIORITY");
+    assert.equal(submit(entry).command.status,"cancelled");
+  }
+  state.system_enabled=true;
+  assert.equal(ack(delivered).error,"COMMAND_EXPIRED");
+  const deliveredStop=poll().command;
+  assert.equal(deliveredStop.command_id,stop.command_id);
+  state.system_enabled=false;
+  assert.equal(ack(deliveredStop).status,"applied");
+  advance(10000);
+  assert.equal(poll().command,null);
+  assert.equal(submit(start).command.status,"cancelled");
+});
+
+test("a delayed older unsent configuration intent cannot supersede a newer applied setting", () => {
+  const {enable,poll,request,submit,advance,state,ack}=scenario();
+  enable(); poll();
+  const old=request("do_min",4.5);
+  advance(100);
+  const newer=request("do_min",5);
+  assert.equal(submit(newer).command.status,"queued");
+  const delivery=poll().command;
+  state.do_min=5;
+  assert.equal(ack(delivery).status,"applied");
+  assert.equal(submit({...old,expected:5}).error,"STATE_CHANGED");
+  assert.equal(poll().command,null);
+});
+
+test("independent settings from the same owner queue, another owner cannot interleave an executable intent", () => {
+  const {app,enable,poll,request,submit,advance}=scenario();
+  enable(); poll();
+  const primary = request("do_min",5);
+  assert.equal(submit(primary).command.status,"queued");
+  const another = app.login().session_token;
+  const otherMode = {...request("mode_auto",false),session_token:another};
+  assert.equal(submit(otherMode).error,"COMMAND_BUSY");
+  assert.equal(submit(request("freq_select",60)).command.status,"queued");
+  advance(1);
+  assert.equal(submit({...request("system_enabled",false),session_token:another}).command.status,"queued");
+});
+
+test("status snapshot reduces Properties reads without bypassing logout, STOP, expiry, or ACK", () => {
+  const {app,enable,poll,request,submit,status,advance,state,ack,token}=scenario();
+  enable(); poll();
+  const entry=request("do_min",5);
+  assert.equal(submit(entry).command.status,"queued");
+  const before=app.metrics.reads;
+  for(let i=0;i<24;i++) assert.equal(status(entry.command_id).status,"queued");
+  assert.equal(app.metrics.reads-before,24,"each status still authenticates the session");
+  const delivered=poll().command;
+  assert.equal(status(entry.command_id).status,"dispatched");
+  state.do_min=5;
+  assert.equal(ack(delivered).status,"applied");
+  assert.equal(status(entry.command_id).status,"applied");
+  app.context.CacheService.getScriptCache().remove("eeem12-command-status-ledger-rollback-guard-v1");
+  assert.equal(status(entry.command_id).status,"applied");
+  advance(1);
+  const start=request();
+  assert.equal(submit(start).command.status,"queued");
+  advance(1);
+  const stop=request("system_enabled",false);
+  assert.equal(submit(stop).command.status,"queued");
+  assert.equal(status(start.command_id).status,"cancelled");
+  advance(25000);
+  assert.equal(status(stop.command_id).status,"expired");
+  assert.equal(app.post({action:"logout",session_token:token}).ok,true);
+  assert.equal(app.post({...identity,action:"command-status",session_token:token,command_id:entry.command_id}).error,"SESSION_INVALID");
 });

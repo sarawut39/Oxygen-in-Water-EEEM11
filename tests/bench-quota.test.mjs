@@ -8,7 +8,7 @@ const contract = JSON.parse(readFileSync(new URL("../https-command-contract-v1.j
 const link = { boot_id: "bench-quota-boot", connection_id: "bench-quota-link" };
 const auth = { ...link, device_id: deviceId, command_protocol_version: 1, device_token: fakeDeviceToken() };
 
-for (const [normal, stops, spacing, limit, readinessReads = 0] of [[60, 2, 1300000, 35000], [180, 4, 450000, 45000], [180, 4, 450000, 45000, 2]]) {
+for (const [normal, stops, spacing, limit, readinessReads = 0] of [[60, 2, 1300000, 35000], [180, 4, 450000, 45000], [180, 4, 450000, 45000, 2], [270, 4, 300000, 45000, 2]]) {
  test(`24h workload including retry, cache eviction, ${normal + stops} commands and 20s Browser refresh, ${readinessReads} readiness reads per click meets ${limit}`, () => {
   let elapsed = 0;
   const app = runtime({clock: () => when + elapsed});

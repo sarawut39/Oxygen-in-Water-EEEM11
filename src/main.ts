@@ -5,6 +5,8 @@ import { HistoryApi, sessionError, type CommandResult, type HistoryAlarm, type A
 import { submitAfterBusy } from "./busy-retry.ts";
 import { DeviceState, controlRejection, epoch, isObject, pollIntervalMs, sameControlValue, type ControlField } from "./protocol.ts";
 
+type PendingCommand = { field: ControlField; value: boolean | number; cancel: AbortController; submitted: boolean };
+
 type DashboardSession = {
   api: HistoryApi;
   credentials: Session;
@@ -23,7 +25,9 @@ type DashboardSession = {
   refreshAfter: number;
   alarms: HistoryAlarm[];
   currentAlarms: AlarmStatus[];
-  commandPending?: { field: ControlField; value: boolean | number; cancel: AbortController };
+  commandPending?: PendingCommand;
+  pendingCommands: Set<PendingCommand>;
+  lastCommandIssueTime?: number;
   commandRefreshRequired?: boolean;
   commandMessage?: string;
 };
@@ -73,7 +77,7 @@ function updateDashboard() {
   if (staleControl) {
     el("status").textContent += " | Last confirmed control state (STALE)";
   }
-  const manualDisabled = confirmed?.mode_auto === true || session.commandPending?.field === "mode_auto" ||
+  const manualDisabled = confirmed?.mode_auto === true || [...session.pendingCommands].some(command => command.field === "mode_auto") ||
     (!!session.commandRefreshRequired && !session.commandPending);
   for (const control of controlInputs) {
     control.disabled = (!!staleControl && control.id.startsWith("slider-")) || ((control.id === "manual" || control.id === "hz") && manualDisabled);
@@ -171,7 +175,7 @@ const rejectedCommands: Record<string, string> = {
   BAD_COMMAND: "Command rejected: invalid setting",
   BAD_COMMAND_ID: "Command rejected: request expired",
   COMMAND_CONFLICT: "Command conflict",
-  STATE_CHANGED: "Setting changed at ESP32. Review the current state",
+  STATE_CHANGED: "Setting changed at ESP32. Refreshing confirmed state; review and press again",
   STATE_CONFLICT: "Command rejected: the setting changed before ESP32 could apply it",
   ALARM_ACTIVE: "Command rejected by ESP32: an alarm is active",
   DO_SAFETY_LOW: "Command rejected by ESP32: DO below the independent safety limit",
@@ -208,37 +212,57 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
   const tell = (message: string) => { session.commandMessage = message; updateDashboard(); };
   if (session.networkOffline || document.hidden) { tell("ESP32 control link unavailable. Command was not sent"); return; }
   if (pressed < (session.quotaBlockedUntil ?? 0)) { tell(rejectedCommands.QUOTA_EXHAUSTED); return; }
-  let link = session.readFailed || session.commandRefreshRequired ? null : session.device.controls(pressed);
+  let link = session.readFailed || session.commandRefreshRequired && !session.commandPending ? null : session.device.controls(pressed);
   const shown = session.device.display(session.device.view(pressed).reading, pressed);
-  const previous = session.commandPending;
+  const pendingForField = [...session.pendingCommands].filter(command => command.field === field);
+  const previous = pendingForField.at(-1);
+  const pendingStop = [...session.pendingCommands].some(command => command.field === "system_enabled" && command.value === false);
+  if (link && session.device.settingConflict(field, link)) link = null;
+  const initialIssueTime = link?.serverTime;
   if (!shown) {
     // An unknown displayed value cannot define a safe toggle intent. Refresh only.
-    if (!previous) await poll(session);
+    if (!session.commandPending) await poll(session);
     if (active === session && !session.commandPending) tell(session.device.controls(performance.now())
       ? "ESP32 is ready. Review the current state and press again" : "ESP32 is not ready. Command was not sent");
     return;
   }
   const startPending = previous?.field === "system_enabled" && previous.value === true;
-  if (link && (field === "vfd_manual" || field === "freq_select") && link.state.mode_auto) {
+  if ((field === "vfd_manual" || field === "freq_select") && (link?.state.mode_auto ||
+      [...session.pendingCommands].some(command => command.field === "mode_auto"))) {
     tell(rejectedCommands.MODE_REQUIRED); return;
   }
   const expected = link?.state[field] ?? shown[field];
   const value = field === "system_enabled" && startPending ? false : select(expected);
   const stop = field === "system_enabled" && value === false;
-  if (previous?.field === "system_enabled" && previous.value === false ||
-      !stop && previous) { tell("Another command is pending or refreshing its state"); return; }
+  if (pendingStop || !stop && previous && sameControlValue(previous.value, value)) {
+    tell(previous?.field === field && sameControlValue(previous.value, value)
+      ? "Same command already pending; waiting for ESP32 acknowledgement"
+      : "Another command is pending or refreshing its state"); return;
+  }
+  // Allow independent fields and confirmed submissions of absolute settings to
+  // overlap. Toggles still use confirmed state and never guess a second ON.
+  const absoluteSetting = field === "do_min" || field === "do_max";
+  if (!stop && (session.pendingCommands.size >= 6 ||
+      previous && (!absoluteSetting || !previous.submitted || pendingForField.length >= 2) ||
+      session.commandPending && !link)) {
+    tell("Another command is pending or refreshing its state"); return;
+  }
   if (link) {
     const blocked = !stop && session.device.settingConflict(field, link) ? "STATE_CONFLICT" : controlRejection(field, value, link.state);
     if (blocked) { tell(rejectedCommands[blocked]); return; }
     if (!stop && sameControlValue(value, expected)) { tell("ESP32 already reports this setting"); return; }
   }
-  previous?.cancel.abort();
+  if (stop) {
+    for (const command of session.pendingCommands) command.cancel.abort();
+    session.pendingCommands.clear();
+  }
   // Own the next readiness read. A background response must not overwrite the
   // state used to authorize this click or a newer priority STOP.
   clearTimeout(session.pollTimer);
   session.pending?.abort();
   session.pending = undefined;
-  const pendingCommand = { field, value, cancel: new AbortController() };
+  const pendingCommand: PendingCommand = { field, value, cancel: new AbortController(), submitted: false };
+  session.pendingCommands.add(pendingCommand);
   session.commandPending = pendingCommand;
   if (field === "mode_auto") {
     el<HTMLButtonElement>("manual").disabled = true;
@@ -268,11 +292,11 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
           await new Promise<void>(resolve => setTimeout(resolve, delay));
         }
         if (readinessSignal.aborted || performance.now() >= readinessDeadline || active !== session ||
-            session.commandPending !== pendingCommand || session.networkOffline || document.hidden) break;
+            !session.pendingCommands.has(pendingCommand) || session.networkOffline || document.hidden) break;
         const started = performance.now();
         try {
           const latest = await session.api.latest(session.credentials.token, session.deviceId, readinessSignal);
-          if (readinessSignal.aborted || active !== session || session.commandPending !== pendingCommand ||
+          if (readinessSignal.aborted || active !== session || !session.pendingCommands.has(pendingCommand) ||
               session.networkOffline || document.hidden) break;
           const receivedAt = performance.now();
           session.device.accept(latest, receivedAt, receivedAt - started);
@@ -289,12 +313,12 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
           if (latest.control) retryDelay = Math.max(2000,
             Math.min(5000, latest.control.valid_until_ms - latest.serverTime));
         } catch (error) {
-          if (readinessSignal.aborted || active !== session || session.commandPending !== pendingCommand) break;
+          if (readinessSignal.aborted || active !== session || !session.pendingCommands.has(pendingCommand)) break;
           if (error instanceof Error && (error.message === sessionError || error.message === "QUOTA_EXHAUSTED")) throw error;
           session.readFailed = true;
         }
       }
-      if (active !== session || session.commandPending !== pendingCommand) return;
+      if (active !== session || !session.pendingCommands.has(pendingCommand)) return;
       if (!link || link.boot_id !== shown.boot_id || readinessSignal.aborted || performance.now() >= readinessDeadline ||
           session.networkOffline || document.hidden) { tell("ESP32 is not ready. Command was not sent"); return; }
       if (!stop && (!sameControlValue(link.state[field], expected) || session.device.settingConflict(field, link))) {
@@ -305,13 +329,18 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
       if (!stop && sameControlValue(value, expected)) { tell("ESP32 already reports this setting"); return; }
     }
     if (signal.aborted || session.networkOffline || document.hidden || active !== session ||
-        session.commandPending !== pendingCommand || Date.now() >= session.credentials.expiresAt) return;
-    const id = `${Math.floor(link.serverTime)}-${crypto.randomUUID().replaceAll("-", "")}`;
+        !session.pendingCommands.has(pendingCommand) || Date.now() >= session.credentials.expiresAt) return;
+    const clickIssueTime = Math.floor(initialIssueTime ?? link.serverTime - (performance.now() - pressed));
+    // A fresh heartbeat can move an estimated server clock backwards by a few
+    // milliseconds. Keep this session's issued click IDs ordered.
+    const issueTime = Math.max(clickIssueTime, (session.lastCommandIssueTime ?? 0) + 1);
+    session.lastCommandIssueTime = issueTime;
+    const id = `${issueTime}-${crypto.randomUUID().replaceAll("-", "")}`;
     session.commandRefreshRequired = true;
     submissionStarted = true;
     const originalLink = link;
     const submitStarted = performance.now();
-    const originalDeadline = Math.min(link.valid_until_ms, link.serverTime + 25_000) - 1500;
+    const originalDeadline = Math.min(link.valid_until_ms, clickIssueTime + 25_000) - 1500;
     let outcome: CommandResult | null = null;
     try {
       outcome = await submitAfterBusy(
@@ -319,7 +348,7 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
         signal,
         () => {
           if ((field === "system_enabled" || field === "vfd_manual") && value === true) return false;
-          if (active !== session || session.commandPending !== pendingCommand || session.readFailed || session.networkOffline ||
+          if (active !== session || !session.pendingCommands.has(pendingCommand) || session.readFailed || session.networkOffline ||
               document.hidden || Date.now() >= session.credentials.expiresAt ||
               originalLink.serverTime + performance.now() - submitStarted >= originalDeadline) return false;
           const current = session.device.controls(performance.now());
@@ -331,6 +360,7 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
         },
         () => tell("Google server busy. Retrying the same pending command"),
       );
+      pendingCommand.submitted = true;
       console.info("Bench command", { command_id: id, field, status: outcome.status, connection_id: link.connection_id });
     } catch (error) {
       // A lost response may mean the server already accepted this ID. Query it without resubmitting.
@@ -339,7 +369,7 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
     // Bound the status-read cost of one command even if Google is slow or unreachable.
     let statusBusy = 0;
     for (let attempt = 0; attempt < 24 && !signal.aborted && (!outcome || !commandMessages[outcome.status]); attempt++) {
-      const interval = outcome?.status === "dispatched" ? 500 : 1000;
+      const interval = attempt < 6 ? (outcome?.status === "dispatched" ? 500 : 1000) : 2000;
       const delay = statusBusy ? Math.min(3000, interval + 250 * 2 ** statusBusy) : interval;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
       if (signal.aborted) break;
@@ -377,6 +407,8 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
       session.commandMessage = "Command cancelled: ESP32 control link changed";
     if (outcome?.status === "cancelled" && outcome.reason === "SESSION_REVOKED")
       session.commandMessage = "Command cancelled: Website session revoked";
+    if (outcome?.status === "cancelled" && outcome.reason === "SUPERSEDED")
+      session.commandMessage = "Command replaced by a newer setting";
     if (outcome?.status === "cancelled" && outcome.reason === "STOP_PRIORITY")
       session.commandMessage = rejectedCommands.STOP_PRIORITY;
   } catch (error) {
@@ -389,10 +421,10 @@ async function sendCommand(field: ControlField, select: (current: boolean | numb
     session.commandMessage = error instanceof Error && rejectedCommands[error.message] ||
       (submissionStarted ? "No acknowledgement from ESP32" : "ESP32 is not ready. Command was not sent");
   } finally {
-    if (active === session && session.commandPending === pendingCommand) {
-      session.commandPending = undefined;
+    if (active === session && session.pendingCommands.delete(pendingCommand)) {
+      if (session.commandPending === pendingCommand) session.commandPending = [...session.pendingCommands].at(-1);
       updateDashboard();
-      void poll(session);
+      if (!session.commandPending) void poll(session);
     }
   }
 }
@@ -535,6 +567,7 @@ el<HTMLFormElement>("access-login").onsubmit = async (event) => {
     }
     active = {
       api, credentials, deviceId: settings.deviceId, device: new DeviceState(), lifetime: new AbortController(),
+      pendingCommands: new Set(),
       readFailed: false, nextPoll: pollIntervalMs, refreshAfter: performance.now() + 60_000, alarms: [], currentAlarms: [],
     };
     el("login").hidden = true;
